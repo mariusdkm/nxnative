@@ -1,7 +1,11 @@
 // NVNformat (nvn.h 0x01–0x9C) → Metal. The table is written entry by entry in NVN enum order; unlisted formats (including 0 and out of range) return 0.
 // Component remapping: "no alpha" formats such as RGBX / RGB_DXT1 read a as 1; RGB-family 16-bit packed formats swap r/b; RGBA4 reverses all four; all others are identity.
-// BC1–7 need GPU BC support (MTLDevice.supportsBCTextureCompression: Apple silicon Macs, A17 Pro and later, M1 iPads); the table does not check it, mtl_init (nvn_mtl.m) and the iOS front end (main.m) refuse a device without it.
+// BC1–7 map to BC, or after nvn_fmt_set_bc(0) to the formats their blocks are transcoded into (nvn_fmt_mtl.h).
 #include "nvn_fmt_mtl.h"
+#include "nvn_bctc.h"
+
+static int g_bc_native = 1;
+void nvn_fmt_set_bc(int native) { g_bc_native = native != 0; }
 
 enum {   // MTLPixelFormat
     R8Unorm = 10, R8Snorm = 12, R8Uint = 13, R8Sint = 14, R16Unorm = 20, R16Snorm = 22, R16Uint = 23, R16Sint = 24, R16Float = 25,
@@ -79,8 +83,21 @@ int nvn_fmt_to_mtl(int f, uint32_t *mtl, uint8_t swz[4]) {
     ent e = {0, 0, 0, 0};
     if (f >= 0x79 && f <= 0x94) { int k = (f - 0x79) % 14; e = (ent){(uint16_t)((f < 0x87 ? ASTC_LDR0 : ASTC_SRGB0) + astc_off[k]), 1, 0, 0}; }
     else if (f > 0 && f < (int)(sizeof T / sizeof *T)) e = T[f];
+    if (!g_bc_native && f >= 0x41 && f <= 0x50) { e.mtl = (uint16_t)nvn_bctc_mtl(nvn_bctc_kind((uint32_t)f, 0), NULL); e.kind = 2; }   // the transcoded format; the swizzle stays (RGB_DXT1: a = 1)
     if (mtl) *mtl = e.kind ? e.mtl : 0;
     if (swz) { swz[0] = e.rb ? NVN_SWZ_B : NVN_SWZ_R; swz[1] = NVN_SWZ_G; swz[2] = e.rb ? NVN_SWZ_R : NVN_SWZ_B; swz[3] = e.noalpha ? NVN_SWZ_ONE : NVN_SWZ_A; }
     if (swz && e.rb == 2) { swz[0] = NVN_SWZ_A; swz[1] = NVN_SWZ_B; swz[2] = NVN_SWZ_G; swz[3] = NVN_SWZ_R; }
     return e.kind;
+}
+
+int nvn_fmt_to_mtl_tex(int f, int is3d, uint32_t *mtl, uint8_t swz[4]) {
+    uint8_t s[4]; int k = nvn_fmt_to_mtl(f, mtl, s);
+    int bk = !g_bc_native && is3d && f >= 0x41 && f <= 0x50 ? nvn_bctc_kind((uint32_t)f, 1) : 0;
+    if (bk) {   // the 3D transcoding's format; its constant channels (a = 1, BC4's G / B = 0, BC5's B = 0) over the format's own swizzle
+        uint8_t ks[4]; uint32_t m = nvn_bctc_mtl(bk, ks);
+        if (mtl) *mtl = m;
+        for (int c = 0; c < 4; c++) if (ks[c] < NVN_SWZ_R) s[c] = ks[c];
+    }
+    if (swz) for (int c = 0; c < 4; c++) swz[c] = s[c];
+    return k;
 }

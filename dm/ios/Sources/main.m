@@ -108,18 +108,16 @@ const char *front_ios_boot_message(void) { return g_boot_message[0] ? g_boot_mes
 static bool g_hud_enabled_from_saved_choice;
 bool front_ios_hud_enabled_from_saved_choice(void) { return g_hud_enabled_from_saved_choice; }
 
-// Why this device cannot run the games: its GPU has no BC texture formats, which the games' textures use and the host does not decompress (dm/gfx/tex/README.md; the A16 and older,
-// GitHub issue #704), so the screen says so instead of Metal aborting at the game's first BC texture. NULL on a supported device. Called by startGame (front_ios.m) once the launcher has set
-// its switches, so this device check gives front_hud_env() a chance to enable the Performance HUD at Play (GitHub issue #840).
+// Why this device cannot run the games: NULL on every device with Metal. A GPU without BC texture formats (the A16 and older, the Apple TV 4K's A15) is logged once here; mtl_init
+// transcodes or stops (docs/reference/rendering.md, "GPUs without BC textures"). Called by startGame (front_ios.m) once the launcher has set its switches, so this device check
+// gives front_hud_env() a chance to enable the Performance HUD at Play (GitHub issue #840).
 const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
-    id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take (mtl_init repeats this check for the other routes)
-    if (gpu.supportsBCTextureCompression) return NULL;
-    snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
-             gpu ? gpu.name.UTF8String : "no Metal device");
-    fprintf(stderr, "[RED] boot: %s\n", msg);
-    return msg;
+    id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take
+    if (!gpu) { snprintf(msg, sizeof msg, "This device has no Metal GPU."); fprintf(stderr, "[RED] boot: %s\n", msg); return msg; }
+    if (!gpu.supportsBCTextureCompression) fprintf(stderr, "[RED] boot: the GPU (%s) has no BC texture formats: BC textures are transcoded at upload (NVN games only)\n", gpu.name.UTF8String);
+    return NULL;
 }
 static void romfs_identity_report(NSString *doc) {
     romfs_id want, got;

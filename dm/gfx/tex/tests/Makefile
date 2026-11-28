@@ -6,10 +6,13 @@ O ?=
 CLANG = clang $(SAN)
 $(O)t_tex: t_tex.c ../nvn_deswizzle.c ../nvn_deswizzle.h ../../nvn/nvn_tex.c ../../nvn/nvn_tex.h
 	$(CLANG) $(CFLAGS) -o $@ t_tex.c ../nvn_deswizzle.c ../../nvn/nvn_tex.c -lm
-$(O)t_fmt_mtl: t_fmt_mtl.m ../nvn_fmt_mtl.c ../nvn_fmt_mtl.h
-	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_fmt_mtl.m ../nvn_fmt_mtl.c -framework Metal -framework Foundation
-run: t_tex t_fmt_mtl
-	./t_fmt_mtl && ./t_tex
+$(O)t_fmt_mtl: t_fmt_mtl.m ../nvn_fmt_mtl.c ../nvn_fmt_mtl.h ../nvn_bctc.c ../nvn_bctc.h ../../msl/bctc.metal
+	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_fmt_mtl.m ../nvn_fmt_mtl.c ../nvn_bctc.c -framework Metal -framework Foundation
+# t_bctc: the BC transcoder against bcdec and the GPU's decoders (third_party/: reference codecs for the tests only, see its README)
+$(O)t_bctc: t_bctc.m ../nvn_bctc.c ../nvn_bctc.h ../../msl/bctc.metal third_party/bc7enc/bc7enc.c
+	$(CLANG) $(CFLAGS) -Wno-unused-function -Wno-sign-compare -fobjc-arc -o $@ t_bctc.m ../nvn_bctc.c -x c third_party/bc7enc/bc7enc.c -framework Metal -framework Foundation -lm
+run: t_tex t_fmt_mtl t_bctc
+	./t_fmt_mtl && ./t_tex && ./t_bctc
 .PHONY: run
 # ASan and UBSan (../../../sanitizers/sanitizers.mk): the CPU test t_tex, built into asan/ (t_fmt_mtl creates Metal textures and stays local)
 include ../../../sanitizers/sanitizers.mk
