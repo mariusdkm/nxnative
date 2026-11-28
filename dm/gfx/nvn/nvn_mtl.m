@@ -578,7 +578,18 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
 // added (resource_vis). Heaps idle for RH_IDLE_NS, and the oldest past
 // RH_CAP bytes waiting, leave the residency set when a submission begins (rh_trim). DM_NVN_RT_RECYCLE=0 makes each texture its own allocation and each family heap exact and freed
 // with its last texture, as before; ab alternates it with the DM_AB phases
-enum { RH_CAP = 256u << 20 }; static const uint64_t RH_IDLE_NS = 3000000000ull;
+// Close to the process's memory limit (g_mem_tight) the wait is RH_IDLE_TIGHT_NS and the cap RH_CAP_TIGHT: a heap waits only for a texture made in the frames still in flight
+enum { RH_CAP = 256u << 20, RH_CAP_TIGHT = 64u << 20 }; static const uint64_t RH_IDLE_NS = 3000000000ull, RH_IDLE_TIGHT_NS = 200000000ull;
+// Under MEM_TIGHT_ROOM to the process's memory limit (os_proc_available_memory: an iPhone's, an Apple TV's 2 GB), set when a submission begins (mem_tight_update): render memory the
+// game can no longer read (waiting recycled heaps, covered render targets, idle frame-scratch blocks) goes after a short wait instead of seconds. Not on the Mac, which has no such
+// limit (docs/reference/memory.md, "Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit")
+static int g_mem_tight;
+#if TARGET_OS_IPHONE
+static const uint64_t MEM_TIGHT_ROOM = 768ull << 20;
+static void mem_tight_update(void) { g_mem_tight = os_proc_available_memory() < MEM_TIGHT_ROOM; }
+#else
+static void mem_tight_update(void) {}
+#endif
 typedef struct { void *heap; uint64_t size, t; } rh_ent;   // heap: retained (CFBridgingRetain); t: when it began to wait
 static os_unfair_lock g_rh_lk = OS_UNFAIR_LOCK_INIT; static rh_ent *g_rh; static unsigned g_rh_n, g_rh_cap; static uint64_t g_rh_bytes;
 static _Atomic uint64_t g_rh_made, g_rh_reused, g_rh_trimmed;   // for the memory readout
@@ -775,7 +786,7 @@ static uint64_t rh_trim_n(int all, unsigned *n_out) {
         os_unfair_lock_lock(&g_rh_lk);
         while (g_rh_n && nd < 64) {
             unsigned old = 0; for (unsigned i = 1; i < g_rh_n; i++) if (g_rh[i].t < g_rh[old].t) old = i;
-            if (!all && now - g_rh[old].t < RH_IDLE_NS && g_rh_bytes <= RH_CAP) break;
+            if (!all && now - g_rh[old].t < (g_mem_tight ? RH_IDLE_TIGHT_NS : RH_IDLE_NS) && g_rh_bytes <= (g_mem_tight ? RH_CAP_TIGHT : RH_CAP)) break;
             drop[nd++] = g_rh[old].heap; bytes += g_rh[old].size; g_rh_bytes -= g_rh[old].size; g_rh[old] = g_rh[--g_rh_n];
         }
         int more = all && g_rh_n;
@@ -2265,6 +2276,7 @@ void mtl_sub_begin(void) {
     movie_kept_flush();
     sub_cut_begin();
     defer_drain();
+    mem_tight_update();   // before the trims below read it
     rh_trim();
     tu_tick();   // the render targets drawn over since their last use go, once a second
     spare_trim(0, NULL);   // packaged textures' spares no re-upload took
@@ -7074,6 +7086,9 @@ static void fam_prepare_write(id<MTLTexture> t, int full) {
 }
 // Distinct compressible image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
 // Single-description storage keeps the ordinary allocation. Families share an exact-sized placement heap, found through the existing alias table rather than a pool-lifetime owner.
+// A description that replaces another size at the address also joins (its predecessor still in the alias table, its NVN object already finalized): a dynamic resolution that moves
+// every frame otherwise takes a heap per size while the submissions in flight hold the old ones (docs/reference/memory.md, "Render memory the game no longer reads held for seconds
+// near an Apple TV's 2 GB limit")
 // Different formats, offsets, CPU-visible, sparse, linear, display, layered and multisample images keep their existing path. Inherited texels are not translated between incompatible
 // layouts: a changed layout is initialized by its GPU writer. Creating its descriptor must not zero another alias's live content in the earlier upload batch.
 static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
@@ -7085,7 +7100,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     MTLTextureDescriptor *d = d0; if (nocomp) { d = [d0 copy]; d.allowGPUOptimizedContents = NO; }
     MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
     if (!need.size) return nil;
-    __block NvImageHeap *owner = nil; MTLTextureDescriptor *largest = d; NSUInteger capacity = need.size; int family = 0;
+    __block NvImageHeap *owner = nil; __block MTLTextureDescriptor *largest = d; __block NSUInteger capacity = need.size; __block int family = 0, successor = 0;
     pthread_mutex_lock(&g_smu);
     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {   // the shared textures that start at this offset (the owner's index)
         if (k->d.format != t->d.format) return;
@@ -7093,7 +7108,12 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         NvImageHeap *o = objc_getAssociatedObject(other, &g_image_heap_owner_key);
         // Metal omits ShaderAtomic from usage; tex_desc gives every writable R32 integer image that capability.
         MTLTextureUsage usage = other.usage | (tex_atomic_capable(other) ? MTLTextureUsageShaderAtomic : 0);
-        if (o && o->heap.size >= need.size && usage == d.usage && (!owner || o->heap.size < owner->heap.size)) owner = o;
+        if (usage != d.usage) return;
+        if (o && o->heap.size >= need.size && (!owner || o->heap.size < owner->heap.size)) owner = o;
+        if (other.width == d.width && other.height == d.height) return;   // another size at this address: the replaced one of a dynamic resolution
+        family = successor = 1;
+        MTLTextureDescriptor *od = [d copy]; od.width = other.width; od.height = other.height;
+        NSUInteger s = [g_dev heapTextureSizeAndAlignWithDescriptor:od].size; if (s > capacity) { capacity = s; largest = od; }
     });
     if (!owner) for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
         const tex_t *other = g_image_desc.vals[i];
@@ -7108,6 +7128,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     int fresh = !owner;
     if (fresh) {
         if (!family) return nil;
+        if (successor) capacity += capacity / 8;   // a dynamic resolution's next size, one of Metal's steps larger, still fits
         int reused; id<MTLHeap> heap = rh_heap(capacity, d.storageMode, d.cpuCacheMode, d.hazardTrackingMode, &reused); if (!heap) return nil;   // from the recycled heaps
         owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed);
         if (owner->compressed) atomic_fetch_add(&g_image_heap_comp_n, 1);
@@ -7488,6 +7509,12 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
         MLOG("large texture ser=%llu %ux%ux%u format %#x target %d levels %u: %llu MB%s", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels,
              (unsigned long long)(mt.allocatedSize >> 20), t->pool && nvn_sparse_pool(t->pool) ? ", in a sparse virtual pool" : t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? ", in a virtual pool" : ""); }
     if (g_allocprof > 0) { static int n; if (n++ < 30 || n % 500 == 0) MLOG("new texture (%s) #%d ser=%llu %ux%ux%u format %#x target %d levels %u storage %p", __func__, n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (void *)t->mem); }
+    // Every texture of 4 MB and more, with what holds it (a placement heap: a resolution family, a storage pair or recycled render-target memory), for a GPU memory spike the
+    // sampled lines above miss (docs/reference/memory.md, "Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit")
+    if (g_allocprof > 0 && mt.allocatedSize >= (4u << 20)) { static _Atomic uint64_t tot; uint64_t a = atomic_fetch_add(&tot, mt.allocatedSize) + mt.allocatedSize; uint64_t mtl_present_count(void);
+        MLOG("big texture ser=%llu %ux%ux%u format %#x levels %u flags %#x pool flags %#x storage %p: %llu MB, %s %llu MB; %llu MB of big textures so far (frame %llu)", (unsigned long long)t->serial,
+             t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, t->d.flags, t->pool ? t->pool->flags : 0, (void *)t->mem, (unsigned long long)(mt.allocatedSize >> 20),
+             mt.heap ? "in a heap of" : "own allocation", (unsigned long long)(mt.heap ? mt.heap.size >> 20 : 0), (unsigned long long)(a >> 20), (unsigned long long)mtl_present_count()); }
     if (getenv("DM_NVN_TEXCPU") && t->pool && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) MLOG("non-swizzled texture on a CPU-visible pool ser=%llu %ux%ux%u format %#x target %d levels %u texture flags %#x pool flags %#x storage %p", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, t->d.flags, t->pool->flags, (void *)t->mem);
     res_add(mt);
     // The takeover of the storage, the entry and the serial's publication in one hold (nvn_owner.m). A texture another thread registered under the key since the lookup above is the
@@ -10639,7 +10666,9 @@ static NvArena *arena_new(size_t minimum) {
     if (r) { if (r == g_arena_next) g_arena_next = nil; [g_arenas removeObjectIdenticalTo:r]; r->fence = 0; r->used = 0; return r; }
     NvArena *a = [NvArena new]; a->buf = [g_dev newBufferWithLength:MAX(minimum, 4u << 20) options:MTLResourceStorageModeShared];
     if (!a->buf) MDIE("cannot allocate %zu bytes of frame scratch", minimum);
-    a->gpu = a->buf.gpuAddress; a->len = a->buf.length; a->cpu = a->buf.contents; res_add(a->buf); g_arena_made++; g_arena_live++; g_arena_live_bytes += a->len; return a;
+    a->gpu = a->buf.gpuAddress; a->len = a->buf.length; a->cpu = a->buf.contents; res_add(a->buf); g_arena_made++; g_arena_live++; g_arena_live_bytes += a->len;
+    if (g_allocprof > 0 && a->len >= (8u << 20)) MLOG("frame scratch arena of %zu MB made (asked %zu MB): %llu alive, %llu MB", a->len >> 20, minimum >> 20, (unsigned long long)g_arena_live, (unsigned long long)(g_arena_live_bytes >> 20));
+    return a;
 }
 // Arenas above ARENA_KEEP bytes are scratch for large one-off work (a geometry draw's capture, up to 256 MB each). They are kept for reuse while that work goes on and released once
 // none has been used for ARENA_IDLE submissions: OCTOPATH TRAVELER II draws a 129,032-triangle mesh through a geometry shader now and then in its battles (nvn_geometry.inc geo_split,
@@ -10647,7 +10676,9 @@ static NvArena *arena_new(size_t minimum) {
 // them again and took 300 ms. The usual blocks above ARENA_KEEP_BLOCKS go the same way once idle (a peak of submissions in flight made them); DM_NVN_ARENA_TRIM=0 keeps them for the
 // rest of the run, as before. A block goes only once the GPU has completed the last submission that used it (its fence, g_done), and never the one a submission is writing
 // (g_sub_arenas holds those, not g_arenas)
-enum { ARENA_KEEP = 32 << 20, ARENA_IDLE = 600, ARENA_KEEP_BLOCKS = 4 };
+// Close to the memory limit (g_mem_tight) the idle wait is ARENA_IDLE_TIGHT: blocks a peak of frames in flight made would otherwise stay for ARENA_IDLE submissions
+// (docs/reference/memory.md, "Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit")
+enum { ARENA_KEEP = 32 << 20, ARENA_IDLE = 600, ARENA_IDLE_TIGHT = 30, ARENA_KEEP_BLOCKS = 4 };
 // idle: submissions since the last use; zero exercises completion protection independently of age in the GPU tests. Returns the number of blocks retired.
 static unsigned arena_trim(uint64_t idle) {
     uint64_t done = g_done; int trim = arena_trim_on(); unsigned n = 0, usual = 0;
@@ -10716,7 +10747,7 @@ void arena_begin(void) {
     g_arena_epoch++;
     if (!g_arenas) { g_arenas = [NSMutableArray array]; g_sub_arenas = [NSMutableArray array]; }
     g_cur_arena = nil;
-    arena_trim(ARENA_IDLE);
+    arena_trim(g_mem_tight ? ARENA_IDLE_TIGHT : ARENA_IDLE);
     if (g_arena_next) { NvArena *a = g_arena_next; g_arena_next = nil; [g_arenas removeObjectIdenticalTo:a]; [g_sub_arenas addObject:a]; g_cur_arena = a; }
 }
 void arena_commit(uint64_t fence) {
@@ -16465,7 +16496,11 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
 // TU_IDLE, a target the game still reads every frame stays. Their texture IDs drop their views, so a pool walk gives them the dummy until a pass writes the texture again
 // (pool_unwritten_target), as for a target never written, rather than making it again; a binding or a write makes it again (tex_mtl_), filled as a new texture is. TU_MAX a pass at
 // most: each serial that goes is a note, and past SER_NOTES of them every texture ID takes the slow path once
-enum { TU_IDLE = 30, TU_MAX = 256 };   // deciseconds; textures a pass
+// Close to the process's memory limit (g_mem_tight) they go after TU_IDLE_TIGHT, checked every TU_EVERY_TIGHT (a pass takes about 0.5 ms): a target drawn over holds no bytes the
+// game can read back (the covering one wrote them, as on the console), so the wait only saves remaking one the game binds again (docs/reference/memory.md, "Render memory the game no
+// longer reads held for seconds near an Apple TV's 2 GB limit")
+enum { TU_IDLE = 30, TU_MAX = 256, TU_IDLE_TIGHT = 1, TU_EVERY_TIGHT = 1 };   // deciseconds; textures a pass
+static uint32_t g_tu_idle = TU_IDLE;   // TU_IDLE, or TU_IDLE_TIGHT near the memory limit (tu_tick)
 static uint32_t g_tu_last;   // g_tu_now at the last pass
 static uint64_t g_tu_n, g_tu_bytes, g_tu_serials, g_tu_pinned, g_tu_ns, g_tu_passes;
 static int tu_use_of(id o, own_use *u) {   // own_use_fn; the pass's mark keeps the record (the sweep below)
@@ -16491,7 +16526,7 @@ static void tu_pass(void) { @autoreleasepool {
     if (!g_tu.n) return;
     uint64_t *sers = NULL; uint32_t nser = 0;
     pthread_mutex_lock(&g_smu);
-    own_dead_stats st = own_alias_dead_locked(now, TU_IDLE, tu_use_of, TU_MAX, &sers, &nser);
+    own_dead_stats st = own_alias_dead_locked(now, g_tu_idle, tu_use_of, TU_MAX, &sers, &nser);
     pthread_mutex_unlock(&g_smu);
     if (nser) {
         os_unfair_lock_lock(&g_rmu);
@@ -16513,8 +16548,8 @@ static void tu_pass(void) { @autoreleasepool {
     g_tu_n += st.n; g_tu_bytes += st.bytes; g_tu_serials += st.serials; g_tu_pinned += st.pinned; g_tu_ns += bp_now() - t0; g_tu_passes++;
     static uint64_t at, was; uint64_t f = atomic_load(&g_cur_frame);
     if (f >= at + 300 && g_tu_n != was) { at = f; was = g_tu_n;
-        MLOG("render targets drawn over and unused for %u s, released up to frame %llu: %llu textures, %llu MB (%llu serial entries with them; %llu kept by a pin), %llu made again; %u covered now; %llu passes, %.2f ms in all",
-             TU_IDLE / 10, (unsigned long long)f, (unsigned long long)g_tu_n, (unsigned long long)(g_tu_bytes >> 20), (unsigned long long)g_tu_serials, (unsigned long long)g_tu_pinned, (unsigned long long)remade, live,
+        MLOG("render targets drawn over and unused for %.1f s, released up to frame %llu: %llu textures, %llu MB (%llu serial entries with them; %llu kept by a pin), %llu made again; %u covered now; %llu passes, %.2f ms in all",
+             g_tu_idle / 10.0, (unsigned long long)f, (unsigned long long)g_tu_n, (unsigned long long)(g_tu_bytes >> 20), (unsigned long long)g_tu_serials, (unsigned long long)g_tu_pinned, (unsigned long long)remade, live,
              (unsigned long long)g_tu_passes, g_tu_ns / 1e6); }
 } }
 static uint32_t g_nua_bdirty;
@@ -16536,9 +16571,16 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
     if (g_tu_manual) return;
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
-    if (g_tu_now - g_tu_last >= 10) {
-        if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= 15)) {
-            // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
+    int tight = g_mem_tight;
+#if TARGET_OS_IPHONE
+    static int said; if (tight && !said++) MLOG("[mem] %llu MB to the memory limit: render targets drawn over go after %.1f s unused, checked every %.1f s (otherwise %d s, every 1 s); recycled heaps wait %.1f s, at most %u MB (otherwise %.0f s, %u MB)",
+                                                (unsigned long long)(os_proc_available_memory() >> 20), TU_IDLE_TIGHT / 10.0, TU_EVERY_TIGHT / 10.0, TU_IDLE / 10,
+                                                RH_IDLE_TIGHT_NS / 1e9, RH_CAP_TIGHT >> 20, RH_IDLE_NS / 1e9, RH_CAP >> 20);
+#endif
+    g_tu_idle = tight ? TU_IDLE_TIGHT : TU_IDLE;
+    if (g_tu_now - g_tu_last >= (tight ? TU_EVERY_TIGHT : 10)) {
+        if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= g_tu_idle / 2)) {
+            // Run one complete frame with pool read marks enabled if no periodic/warm probe ran within half of g_tu_idle.
             g_pm_tu_probe_frame = atomic_load(&g_cur_frame) + 1;
             g_pm_tu_probe_fence = 0;
             return;
