@@ -15,6 +15,14 @@ struct SettingRow: View {
         guard locked else { return s.note }
         return (s.note.isEmpty ? "" : s.note + " · ") + (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file")
     }
+    #if os(tvOS)
+    // The values a slider would stop at, low to high (bounds and step as RangeDisplay.slider gives them: finite, step > 0)
+    private static func rangeSteps(_ b: ClosedRange<Double>, _ step: Double) -> [Double] {
+        stride(from: 0.0, through: ((b.upperBound - b.lowerBound) / step).rounded(), by: 1).map { b.lowerBound + $0 * step }
+    }
+    // The step nearest the value (a saved 1.0 is the step 1.00)
+    private static func nearest(_ v: Double, _ steps: [Double]) -> Double { steps.min { abs($0 - v) < abs($1 - v) } ?? v }
+    #endif
 
     private var settingLabel: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -36,6 +44,16 @@ struct SettingRow: View {
             case "range":
                 switch m.rangeDisplay(s) {
                 case .slider(let value, let bounds, let step, let label):
+                    #if os(tvOS)   // tvOS has no slider: the range's steps as a menu, which the focus engine works
+                    Picker(selection: Binding(get: { Self.nearest(s.validRangeValue(m.values[s.env] ?? s.def) ?? value, Self.rangeSteps(bounds, step)) },
+                                              set: { m.values[s.env] = String(format: "%.2f", $0) })) {
+                        ForEach(Self.rangeSteps(bounds, step), id: \.self) { Text(m.rangeLabel(s, $0)).tag($0) }
+                    } label: {
+                        settingLabel
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityValue(label)
+                    #else
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             settingLabel
@@ -48,6 +66,7 @@ struct SettingRow: View {
                             .accessibilityLabel(s.label)
                             .accessibilityValue(label)
                     }
+                    #endif
                 case .raw(let text):
                     HStack {
                         settingLabel

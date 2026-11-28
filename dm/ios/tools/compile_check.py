@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Compile the iOS host's sources for the iPhone SDK without game files, signing or an Xcode project (CI's iOS build check).
+"""Compile the iOS host's sources for the iPhone SDK (or, with DM_APPLE_SDK=appletvos, the Apple TV's) without game files, signing or an Xcode project (CI's iOS build check).
 
 The source list, header paths and -D flags come from the expanded compile commands of dm/host/Makefile, as gen_build.py takes them for the Xcode project:
 the _mac sources stay out, main.c is compiled with -Dmain=dm_main, and dm/ios/Sources (Objective-C; Launcher.swift is not compiled) is added.
 Each file is compiled to nothing (-c -o /dev/null), so the assembler sees entry.S and the embedded-segment files (Gen/embed.S) are not needed.
-Usage: DM_GAME=<base game title ID> compile_check.py   (or GAME=)   Exit status 1 when any file fails."""
+Usage: DM_GAME=<base game title ID> compile_check.py   (or GAME=; DM_APPLE_SDK=iphoneos (default) or appletvos)   Exit status 1 when any file fails."""
 import concurrent.futures, os, shlex, subprocess, sys
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 host, ios = f'{repo}/dm/host', f'{repo}/dm/ios'
 game = os.environ.get('GAME') or os.environ.get('DM_GAME')
 if not game: sys.exit('set GAME (or DM_GAME) to a base game title ID')
+apple_sdk = os.environ.get('DM_APPLE_SDK') or 'iphoneos'
+version_min = {'iphoneos': '-miphoneos-version-min=26.0', 'appletvos': '-mtvos-version-min=26.0'}.get(apple_sdk)   # the deployment target of app.yml
+if not version_min: sys.exit(f'DM_APPLE_SDK must be iphoneos or appletvos, not {apple_sdk}')
 env = dict(os.environ, GAME=game)
-subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos'], check=True, env=env)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos'], capture_output=True, text=True, check=True, env=env).stdout
+subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', f'MSL_SDK={apple_sdk}'], check=True, env=env)
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', f'MSL_SDK={apple_sdk}'], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
 lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
 srcs, incs, defs = [], [], []
@@ -28,9 +31,9 @@ ios_src = os.path.normpath(f'{ios}/Sources')
 srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != ios_src]
 srcs += sorted(os.path.join(ios_src, f) for f in os.listdir(ios_src) if f.endswith(('.c', '.m')))
 dirs = list(dict.fromkeys(os.path.dirname(s) for s in srcs))
-flags = ['-arch', 'arm64', '-miphoneos-version-min=26.0', '-mcpu=apple-m1', '-fobjc-arc', '-O1', '-w'] + defs + [f'-I{d}' for d in incs + dirs]
+flags = ['-arch', 'arm64', version_min, '-mcpu=apple-m1', '-fobjc-arc', '-O1', '-w'] + defs + [f'-I{d}' for d in incs + dirs]
 def one(s):
-    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
+    c = ['xcrun', '-sdk', apple_sdk, 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
     if s.endswith('.c'): c[4:4] = ['-std=gnu11']
     p = subprocess.run(c, capture_output=True, text=True)
     return s, p.returncode, p.stderr

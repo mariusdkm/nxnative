@@ -97,8 +97,10 @@ void front_gpu_lost(void);
 // Offline HTML pages (the web applet's offline pages; hle_web.c): a web view over the game picture (web_apple.m, Mac and iPhone). Called from guest threads; the front end works on its main
 // thread. front_web_open: dir = the folder the document path is relative to (an HtmlDocument's html-document), path = the document path with its query, callback = the URL prefix whose
 // loading ends the page (exit reason 3, the URL as the last URL), hidden = loaded without being shown until front_web_show. 0 = opened; -1 = no web view (no window): the caller's
-// stand-in answers. front_web_send hands the page a content message (its nx "message" event); front_web_close removes the page. The defaults (hle_web.c, weak) have no web view
+// stand-in answers; FRONT_WEB_NONE = the platform has no web view (tvOS: no WebKit): the caller closes the page as the player's B. front_web_send hands the page a content message
+// (its nx "message" event); front_web_close removes the page. The defaults (hle_web.c, weak) have no web view
 typedef struct { uint32_t repeat_delay, repeat_pulse; } dm_web_opts;   // key repeat in frames (the argument's SetKeyRepeatFrame); 0 = the browser's default
+enum { FRONT_WEB_NONE = -2 };
 int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts);
 void front_web_show(void);
 void front_web_send(const char *msg, size_t n);

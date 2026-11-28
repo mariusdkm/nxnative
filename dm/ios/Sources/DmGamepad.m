@@ -14,9 +14,13 @@
 //   The virtual gamepad (all but the menu button) hides while a physical controller is connected and comes back when it is removed; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
 //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad, the next player 2, and so on up to 8; see "Physical controllers" below.
 //   Shaking the phone shakes the controller (DM_BTN_SHAKE: its six-axis sensor, hle_hid.c), whichever controls are in use; see "Shaking the phone" below.
+//   tvOS (the TV is the screen, a controller drives the game): no touch controls and no device motion; a hint asks for an extended gamepad while none is connected, and the Siri
+//   Remote's Menu (Back) button opens the in-game menu (see "The Siri Remote" below), so neither it nor a controller's Menu / B leaves the app (front_ios.m front_tv_game_input).
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
+#if !TARGET_OS_TV   // tvOS has no Core Motion: the box does not move (controllers bring their own motion, motion_apple.h)
 #import <CoreMotion/CoreMotion.h>
+#endif
 #import <CoreText/CoreText.h>
 #include <pthread.h>
 #include "dm.h"
@@ -46,6 +50,7 @@ static void publish(void) {   // the touch gamepad and the shake; the host ORs t
     pthread_mutex_unlock(&g_mu);
 }
 
+#if !TARGET_OS_TV
 // ---- Shaking the phone ----
 // The accelerometer at 60 Hz (no gyroscope, no permission prompt): gravity is followed by a slow low-pass (about 0.8 s), and a sample whose acceleration beyond it exceeds DM_SHAKE_G
 // (1.5 G by default; Documents/env.txt overrides) is a hit. The controller is shaken until 120 ms after the last hit: a flick is one shake (the host finishes it as a whole cycle)
@@ -108,6 +113,7 @@ static void phone_motion_start(UIView *body) {
         dm_motion_set_switch(0, as, ws);
     }];
 }
+#endif
 
 // ---- Layout constants (in u; x measured from the outer edge, the right half mirrors) ----
 static const CGFloat
@@ -137,6 +143,11 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 @interface DmGamepad : UIView
 - (void)arrange:(DmLayout)layout;
 - (BOOL)menuTakes:(CGPoint)p;
+#if TARGET_OS_TV
+- (void)openMenu;
+- (void)menuShown;
+- (void)menuClosed;
+#endif
 @end
 // The menu button: a UIButton whose menu is the in-game menu (UIKit draws it and takes the touches while it is open). Its hit circle is larger than the drawn one, and a key nearer
 // to the touch wins (− / + sit beside it), so it asks the pad
@@ -144,6 +155,14 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 @end
 @implementation DmMenuButton
 - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e { DmGamepad *pad = (DmGamepad *)self.superview; return [pad menuTakes:[self convertPoint:p toView:pad]]; }
+#if TARGET_OS_TV   // the menu's own presentation tells the pad when it is up and when it goes (the Siri Remote opened it, [DmGamepad openMenu])
+- (void)contextMenuInteraction:(UIContextMenuInteraction *)i willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)c animator:(id<UIContextMenuInteractionAnimating>)a {
+    [super contextMenuInteraction:i willDisplayMenuForConfiguration:c animator:a]; [(DmGamepad *)self.superview menuShown];
+}
+- (void)contextMenuInteraction:(UIContextMenuInteraction *)i willEndForConfiguration:(UIContextMenuConfiguration *)c animator:(id<UIContextMenuInteractionAnimating>)a {
+    [super contextMenuInteraction:i willEndForConfiguration:c animator:a]; [(DmGamepad *)self.superview menuClosed];
+}
+#endif
 @end
 static __weak DmGamepad *g_view;
 static void pads_start(void);   // Physical controllers, below
@@ -157,7 +176,9 @@ static void pads_start(void);   // Physical controllers, below
     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
     DmMenuButton *_menu;                           // opens the in-game menu (GameMenu.swift)
+#if !TARGET_OS_TV   // tvOS has no feedback generators (and no touch controls)
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
+#endif
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _full, _tap;                              // the 3D layout / the Tap layout is current
@@ -165,6 +186,11 @@ static void pads_start(void);   // Physical controllers, below
     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
     DmLayout _layout;
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
+#if TARGET_OS_TV
+    UILabel *_noPad;                               // asks for a controller while none is connected
+    BOOL _menuOpen, _menuUp;                       // the in-game menu was asked for / is shown
+    CFTimeInterval _menuClosed;                    // when it last closed
+#endif
 }
 
 static UIColor *k_idle, *k_on, *k_line, *k_ringFill, *k_text, *k_textOn;
@@ -187,12 +213,17 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
         [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
             [(UIView *)environment setNeedsLayout];
         }];
-        self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+#if !TARGET_OS_TV   // tvOS views take no direct touches
+        self.multipleTouchEnabled = YES;
+#endif
+        self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+#if !TARGET_OS_TV
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [_touchFeedback prepare];
         }
+#endif
         _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable];
         static dispatch_once_t once;
         dispatch_once(&once, ^{
@@ -218,6 +249,13 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
         __weak DmGamepad *weakSelf = self;
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
         [self addSubview:_menu];
+#if TARGET_OS_TV   // no touch controls: the controllers play, and the gear shows where the Siri Remote's Menu button opens the menu
+        _controls.hidden = YES;
+        _noPad = [UILabel new]; _noPad.textAlignment = NSTextAlignmentCenter; _noPad.numberOfLines = 0; _noPad.textColor = UIColor.whiteColor;
+        _noPad.font = [UIFont systemFontOfSize:29 weight:UIFontWeightSemibold]; _noPad.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+        _noPad.text = @"Connect a game controller (Settings > Remotes and Devices > Bluetooth).\nThe remote's Back button opens the menu.";
+        [self addSubview:_noPad];
+#endif
         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
         if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
@@ -228,8 +266,10 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidDisconnectNotification object:nil];
         pads_start();
         [self padsChanged:nil];
+#if !TARGET_OS_TV
         motion_start();
         phone_motion_start(self);
+#endif
     }
     return self;
 }
@@ -252,8 +292,12 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
     [self reset]; _tap = NO; _full = NO; [self applyLayout]; [self setNeedsLayout];
 }
 - (void)setTouchFeedback:(BOOL)on {
+#if TARGET_OS_TV
+    (void)on;
+#else
     if (!on) { _touchFeedback = nil; return; }
     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
+#endif
 }
 
 // ---- Layout (points; computed inside the safe area) ----
@@ -385,9 +429,11 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits;
     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
+#if !TARGET_OS_TV
     if (pressed || (gripping & ~_hapticSticks)) {
         [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
     }
+#endif
     _hapticSticks = gripping;
     _faceBits = face; _dpadBits = dpad; _btnBits = btn;
     pthread_mutex_lock(&g_mu);
@@ -428,7 +474,11 @@ int front_web_touch(void);
 }
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     UIView *v = [super hitTest:p withEvent:e];
+#if TARGET_OS_TV
+    return v == self ? nil : v;   // no touch controls and no touch screen: only the menu button
+#else
     return v == self && front_web_touch() && ![self controlAt:p] ? nil : v;
+#endif
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     BOOL game = NO;
@@ -512,7 +562,11 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+#if !TARGET_OS_TV
     UIWindowScene *ws = self.window.windowScene; if (ws) atomic_store(&g_iface_orient, (int)ws.effectiveGeometry.interfaceOrientation);
+#else
+    _noPad.frame = CGRectMake(0, CGRectGetMaxY(self.bounds) - 200, self.bounds.size.width, 110);
+#endif
     CGFloat u = self.u;
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     CGFloat scale = MAX(self.traitCollection.displayScale, 1);
@@ -745,6 +799,35 @@ static void pads_reread(void) {
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) read_pad(g_held[p]);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
 }
+#if TARGET_OS_TV
+// ---- The Siri Remote ----
+// A micro gamepad, so no player (pad_usable). Its Menu (Back) button opens the in-game menu; while the game runs UIKit gets none of its presses, so it does not leave the app.
+// While the menu is open UIKit takes the controllers (front_tv_game_input), the focus engine moves through the menu and Menu closes it, and the game holds its input
+// (dm_input_hold), so the presses that work the menu are not the game's
+static void remote_listen(void) {
+    for (GCController *c in GCController.controllers) {
+        GCMicroGamepad *m = c.extendedGamepad ? nil : c.microGamepad;
+        if (!m || m.buttonMenu.pressedChangedHandler) continue;
+        LOG("controller '%s': its Menu button opens the in-game menu", pad_name(c));
+        m.buttonMenu.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) { (void)b; (void)v; if (pressed) dispatch_async(dispatch_get_main_queue(), ^{ [g_view openMenu]; }); };
+    }
+}
+- (void)openMenu {
+    if (_menuOpen || CACurrentMediaTime() - _menuClosed < 0.5) return;   // the Menu press that closed the menu reaches this handler too
+    _menuOpen = YES; _menuUp = NO; [self reset]; dm_input_hold(1); front_tv_game_input(false);
+    [_menu performPrimaryAction];
+    __weak DmGamepad *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{   // UIKit showed no menu: the game gets its controllers back
+        DmGamepad *me = weakSelf; if (!me || !me->_menuOpen || me->_menuUp) return;
+        LOG("[RED] front end: the in-game menu did not open; the controllers go back to the game"); [me menuClosed];
+    });
+}
+- (void)menuShown { _menuUp = YES; }
+- (void)menuClosed {
+    if (!_menuOpen) return;
+    _menuOpen = _menuUp = NO; _menuClosed = CACurrentMediaTime(); dm_input_hold(0); front_tv_game_input(true);
+}
+#endif
 - (void)padsChanged:(NSNotification *)note {
     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
     if (gone) pad_unlisten(gone);   // even a controller still waiting for its first press can have a handler
@@ -753,7 +836,12 @@ static void pads_reread(void) {
         if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)");
     }
     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
+#if TARGET_OS_TV
+    remote_listen();
+    dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_noPad.hidden = any; [self reset]; });   // no touch controls to hide: the hint goes while a controller is in use
+#else
     dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_controls.hidden = any; [self reset]; });   // the touch gamepad hides while any controller is in use
+#endif
 }
 @end
 

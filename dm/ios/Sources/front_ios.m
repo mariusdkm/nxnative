@@ -1,12 +1,21 @@
 // iOS front end (the iOS implementation of front.h): a Metal view of the picture's shape (16:9, or what the game presents: front_picture_shape) + a full-screen virtual gamepad layer (DmGamepad.m). Where they go is DmLayout.h's: in landscape the picture
 // is centered (black bars) and the controls are drawn over it; in portrait, or on an iPhone Duo half folded, the picture sits above the controls. With a TV connected the Metal view
 // is on the TV and the phone shows the pad (DmTVSceneDelegate).
+// On tvOS the same front end runs on the TV itself: no touch controls, no rotation, a controller drives the game, and the root view controller is GameController's
+// GCEventViewController (front_tv_game_input).
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
+#if TARGET_OS_TV
+#import <GameController/GameController.h>   // GCEventViewController
+#endif
+#if TARGET_OS_TV
+#import <AVKit/AVKit.h>   // UIWindow.avDisplayManager, AVDisplayCriteria (front_tv_match_60)
+#import <CoreMedia/CoreMedia.h>
+#endif
 #include <errno.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
 #include "front.h"
@@ -40,6 +49,9 @@ static void front_ios_power_watch(void);
 static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static UILabel *front_ios_fps_label(void);
+#if TARGET_OS_TV
+static void front_tv_match_60(UIWindow *w);
+#endif
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -59,7 +71,12 @@ static UILabel *front_ios_fps_label(void);
     }
     return self;
 }
-- (void)didMoveToWindow { [super didMoveToWindow]; [self setNeedsLayout]; screen_refresh(); }   // the phone's screen or a TV's (DmTVSceneDelegate)
+- (void)didMoveToWindow {   // the phone's screen or a TV's (DmTVSceneDelegate)
+    [super didMoveToWindow]; [self setNeedsLayout]; screen_refresh();
+#if TARGET_OS_TV
+    front_tv_match_60(self.window);   // here, not in startGame: the root view is not in its window yet when the game starts without the launcher (DM_LAUNCHER=0)
+#endif
+}
 - (void)layoutSubviews {   // render at the pixels of the screen the view is on (an iPad window can move to another), at most maxPixelWidth across
     [super layoutSubviews];
     CAMetalLayer *l = (CAMetalLayer *)self.layer;
@@ -72,6 +89,27 @@ static UILabel *front_ios_fps_label(void);
     if (!CGSizeEqualToSize(l.drawableSize, px)) { l.drawableSize = px; dm_fstep_settle(); }
 }
 @end
+#if TARGET_OS_TV
+// The games step at the Switch's 60 Hz, so a TV the Apple TV drives at 50 Hz shows 50 of their 60 frames a second. Asks the TV for 60 Hz SDR at the screen's size, which tvOS
+// honours only with Settings → Video and Audio → Match Content → Match Frame Rate on (docs/reference/frame-rate.md, "A 50 Hz TV shows 50 of the game's 60 frames")
+static void front_tv_match_60(UIWindow *w) {
+    if (!w) { LOG("front end: 60 Hz request: the game view has no window"); return; }
+    AVDisplayManager *dm = w.avDisplayManager;
+    int hz = front_screen_max_fps();
+    if (!dm.displayCriteriaMatchingEnabled) {
+        if (hz % 60) LOG("[RED] front end: the TV runs at %d Hz and Match Content → Match Frame Rate is off (Settings → Video and Audio), so the game, which steps at 60 Hz, runs slow and unevenly; turn it on, or set Format to 60 Hz", hz);
+        else LOG("front end: the TV runs at %d Hz; Match Frame Rate is off, so the app asks for no other rate", hz);
+        return;
+    }
+    int px_w = 1920, px_h = 1080; front_display_pixels(&px_w, &px_h);
+    CMVideoFormatDescriptionRef fd = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_H264, px_w, px_h, NULL, &fd);   // no transfer-function extension: SDR
+    if (st != noErr || !fd) { LOG("[RED] front end: 60 Hz request to the TV not made: CMVideoFormatDescriptionCreate %d", (int)st); return; }
+    dm.preferredDisplayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:60 formatDescription:fd];
+    CFRelease(fd);
+    LOG("front end: asked the TV for 60 Hz SDR at %dx%d (it ran at %d Hz)", px_w, px_h, hz);
+}
+#endif
 static void tv_attach(void);
 
 @interface DmRootView : UIView
@@ -90,7 +128,11 @@ static void tv_attach(void);
 }
 @end
 
+#if TARGET_OS_TV
+@interface DmRootVC : GCEventViewController
+#else
 @interface DmRootVC : UIViewController
+#endif
 @property (nonatomic, strong) DmGameView *game;
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
@@ -130,12 +172,19 @@ static void launcher_done(void) { [g_root startGame]; }
 #endif
     front_ios_power_watch();
     front_ios_notify_setup();
+#if TARGET_OS_TV
+    self.controllerUserInteractionEnabled = YES;   // UIKit drives the launcher and the hints until the game starts (startGame)
+#endif
     if (!front_ios_boot_ok()) {   // No game files: show a hint and do not start the host
         const char *why = front_ios_boot_message();
+#if TARGET_OS_TV   // tvOS has no Files app and no Documents folder the player can reach (main.m app_data_dir)
+        [self showHint:why ? [NSString stringWithFormat:@"Game files unusable.\n%s", why] : @"Game files not found.\nBuild the app with its game files (romfs) inside, or put romfs.img into its Library/Caches folder, then restart."]; return;
+#else
         [self showHint:why ? [NSString stringWithFormat:@"Game files unusable.\n%s", why] : @"Game files not found.\nPut the RomFS folder into this App's Documents as \"romfs\" (Files app), then restart."]; return;
+#endif
     }
     front_ios_audio_watch();
-#if defined(__IPHONE_27_0)   // compiled only with an SDK that has the scene accessory API
+#if defined(__IPHONE_27_0) && !TARGET_OS_TV   // compiled only with an iOS SDK that has the scene accessory API (tvOS has no external display: the TV is the app's screen)
     if (@available(iOS 27.0, *)) {   // iOS 27 offers a TV scene only to a registered scene accessory, no longer from the Info.plist entry alone (that path stays for iOS 26)
         UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"TV" sessionRole:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
         c.delegateClass = NSClassFromString(@"DmTVSceneDelegate");
@@ -177,12 +226,17 @@ static void launcher_done(void) { [g_root startGame]; }
             setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%.3f:1) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, r, v);
         }
     }
+#if !TARGET_OS_TV
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
+#endif
     self.fill = dm_picture_fill(getenv("DM_PICTURE_FIT"));
     if (self.fill) LOG("front end: picture Fill (DM_PICTURE_FIT=fill), the 16:9 picture covers the screen in landscape and its edges are cropped");
     self.view.clipsToBounds = YES;   // with Fill the game view is larger than the screen
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
+#if TARGET_OS_TV
+    self.game.maxPixelWidth = 1920;   // as on a TV the phone drives (tv_attach): the game renders at most 1080p, and a 4K drawable would only add an upscale
+#endif
     dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];
     g_layer = (CAMetalLayer *)self.game.layer;
@@ -198,6 +252,9 @@ static void launcher_done(void) { [g_root startGame]; }
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
     front_ios_boot();
+#if TARGET_OS_TV
+    front_tv_game_input(true);
+#endif
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -246,12 +303,19 @@ static void launcher_done(void) { [g_root startGame]; }
     if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
     front_ios_notify_ask();
 }
+#if !TARGET_OS_TV   // tvOS has no home indicator, edge gestures, status bar or orientations
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
+#endif
 @end
 UIViewController *front_ios_root(void) { return [DmRootVC new]; }
+#if TARGET_OS_TV
+// While the game runs the controllers and the Siri Remote are the game's (GameController's handlers, DmGamepad.m): UIKit gets none of their presses, so Menu and B do not leave the
+// app. UIKit takes them while the in-game menu is open (DmGamepad.m openMenu), so the focus engine can move through it and Menu closes it. Main thread
+void front_tv_game_input(bool game) { g_root.controllerUserInteractionEnabled = !game; }
+#else
 
 // Rotation (DM_ROTATION; DmRotation.h, DmLayout.h dm_rotation_mask). The phone's Info.plist lists only the two landscapes (the Duo's inner display follows its bounds) and the iPad's
 // all four; the app delegate (main.m) answers with this, which replaces that list, so portrait can be chosen on a phone too while auto keeps each device's list
@@ -285,6 +349,7 @@ void dm_rotation_set(const char *value) {
                 LOG("front end: rotation %s: the window did not turn (%s)", now, e.localizedDescription.UTF8String); }];
     }
 }
+#endif
 
 // A TV (cable or AirPlay): iOS gives the app the TV as a scene of its own instead of mirroring the phone. The game's view moves there, 16:9 fills the TV, and the game is
 // docked as a Switch on its dock (1080p, the operation mode change notification); the phone keeps the pad. Unplugging puts the view back and the mode the game had before
@@ -338,7 +403,9 @@ bool dm_setting_live(const char *env, const char *value) {
         dm_set_opmode(m); dm_gamepad_opmode_changed(); LOG("front end: console mode %s (in-game menu)", m ? "docked" : "handheld");
         return true;
     }
+#if !TARGET_OS_TV
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
+#endif
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
@@ -364,8 +431,10 @@ int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
+#if !TARGET_OS_TV   // a TV's brightness is not the app's to read (tvOS has no UIScreen brightness): it stays -1, as on the Mac
     g_brightness = UIScreen.mainScreen.brightness;
     [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; }];
+#endif
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
@@ -489,6 +558,12 @@ void front_web_detach(UIView *box) { (void)box; }
 // An app of one program that asks to start again (oe::RequestToRelaunchApplication: Super Smash Bros. Ultimate after a language change) cannot either: it asks the player on screen to
 // open it again, for 3 s, then ends. No notification there: such an app never asked for them, and a prompt now would come as the app ends
 static int multi_program(void) { const char *e = getenv("DM_EXEC_OUT"); return e && *e; }
+#if TARGET_OS_TV
+// tvOS notifications carry only a badge (no alert text, no delivered list): the player is asked on screen to open the app again, as when notifications are not allowed
+static void front_ios_notify_setup(void) {}
+static void front_ios_notify_ask(void) {}
+static int notify_allowed(void) { return 0; }
+#else
 @interface DmNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
 @implementation DmNotifyDelegate
@@ -515,6 +590,7 @@ static int notify_allowed(void) {
     if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return 0;
     return st == UNAuthorizationStatusAuthorized || st == UNAuthorizationStatusProvisional || st == UNAuthorizationStatusEphemeral;
 }
+#endif
 static void handoff_notice(NSString *text) {   // the game is ending: no sound, and a line on a dark screen in its place
     dm_audio_suspend(1);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -541,6 +617,7 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
     }
     handoff_notice([NSString stringWithFormat:@"Starting %@\u2026", nm]);
     usleep(1500 * 1000);
+#if !TARGET_OS_TV   // notify_allowed is 0 there
     UNMutableNotificationContent *c = [UNMutableNotificationContent new]; c.body = [NSString stringWithFormat:@"Tap to start %@", nm];
     UNNotificationRequest *r = [UNNotificationRequest requestWithIdentifier:@"dm.program" content:c trigger:[UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1.0 repeats:NO]];
     __block NSError *err = nil; dispatch_semaphore_t added = dispatch_semaphore_create(0);
@@ -548,6 +625,7 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
     if (dispatch_semaphore_wait(added, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) LOG("[RED] front end: the notification for program %d was not scheduled within 2 s", index);
     else if (err) LOG("[RED] front end: the notification for program %d could not be scheduled: %s", index, err.localizedDescription.UTF8String);
     else LOG("front end: \"Starting %s\" shown, notification for program %d scheduled", nm.UTF8String, index);
+#endif
 }
 void front_run(void (*guest)(void)) { guest(); }   // Already on main.m's big-stack thread
 

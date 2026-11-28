@@ -30,7 +30,8 @@ class EntitlementsTests(unittest.TestCase):
             package = root / 'package'
             for folder in (caller, ios / 'tools', ios / 'Sources', project / 'Gen', app, package):
                 folder.mkdir(parents=True)
-            (ios / 'project.yml').touch()
+            for spec in ('app.yml', 'project.yml'):
+                (ios / spec).touch()
             custom = caller / "custom $ ' `memory`.plist"
             custom.write_bytes(plistlib.dumps(CUSTOM))
             # A same-named file in the script's directory must not replace the caller's choice.

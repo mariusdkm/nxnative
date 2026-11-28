@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 
 def signing_settings(project):
-    """Read only the app's Release signing settings, including changes made in Xcode."""
+    """Read only the app's Release signing settings, including changes made in Xcode, and the SDK it builds for (SDKROOT: iphoneos or appletvos)."""
     pbx = Path(project) / 'project.pbxproj'
     if not pbx.is_file(): return {}
     result = subprocess.run(['/usr/bin/plutil', '-convert', 'json', '-o', '-', str(pbx)], capture_output=True, text=True)
@@ -16,7 +16,7 @@ def signing_settings(project):
     if not target: return {}
     configs = objects[target['buildConfigurationList']]['buildConfigurations']
     settings = next((objects[c]['buildSettings'] for c in configs if objects[c]['name'] == 'Release'), {})
-    return {k: settings[k] for k in ('PRODUCT_BUNDLE_IDENTIFIER', 'DEVELOPMENT_TEAM') if isinstance(settings.get(k), str)}
+    return {k: settings[k] for k in ('PRODUCT_BUNDLE_IDENTIFIER', 'DEVELOPMENT_TEAM', 'SDKROOT') if isinstance(settings.get(k), str)}
 
 
 def workspace_tree(workspace):
@@ -33,11 +33,13 @@ def workspace_projects(workspace):
         if kind == 'absolute': yield Path(path).resolve()
 
 
-def check_bundle_id(workspace, project, bundle_id):
+def check_bundle_id(workspace, project, bundle_id, sdk='iphoneos'):
+    """One app per bundle ID and platform: an iPhone app and an Apple TV app of the same game may share it (sdk: the SDK this project builds for)."""
     for other in workspace_projects(workspace):
         if other == Path(project).resolve() or not other.exists(): continue
-        used = signing_settings(other).get('PRODUCT_BUNDLE_IDENTIFIER', '')
-        if used.lower() == bundle_id.lower():
+        settings = signing_settings(other)
+        used = settings.get('PRODUCT_BUNDLE_IDENTIFIER', '')
+        if used.lower() == bundle_id.lower() and settings.get('SDKROOT', 'iphoneos') == sdk:
             raise ValueError(f'bundle ID {bundle_id} is already used by {other}; choose a different --bundle-id for this game')
 
 

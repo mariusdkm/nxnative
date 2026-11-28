@@ -6,7 +6,8 @@
 // While a page is shown it holds the input (dm_input_hold): the game reads nothing, as an application out of focus.
 // Pages: in DM_HTML (default: the folder "html" beside the RomFS folder), in its html-document folder or in html<n>/html-document (one folder per HtmlDocument NCA, as nx_extract
 // writes them). Without the page, or without a web view (a windowless run), the stand-in of before answers: the page loads at once, sends one empty content message and closes when
-// it appears (exit reason 0, no last URL).
+// it appears (exit reason 0, no last URL). On a platform that has no web view at all (tvOS has no WebKit: front_web_open returns FRONT_WEB_NONE) the page is found but closes as if
+// the player pressed B on its first page (exit reason 1, no last URL): when it opens in the foreground, or when it appears; the game then goes on as after the player backed out of it.
 // ShowOfflineHtmlPageArg (0x2000 bytes): u16 entry count at +0, entries from +8, each {u16 type, u16 size, u32 0} and its data. OfflineHtmlPageReturnValue: u64 exit reason at +0,
 // the last URL at +8 (0x1000 bytes), its size at +0x1008; its getters stay in the SDK
 #include "hle.h"
@@ -69,7 +70,7 @@ __attribute__((weak)) void front_web_shot(const char *path) { (void)path; }
 static _Alignas(16) uint8_t g_ev_web[0x100];
 static pthread_mutex_t g_web_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_web_cv = PTHREAD_COND_INITIALIZER;
-static int g_web_state, g_web_real, g_web_held;   // g_web_real: a web view shows the page (0: the stand-in); g_web_held: the page holds the input
+static int g_web_state, g_web_real, g_web_held, g_web_back;   // g_web_real: a web view shows the page (0: the stand-in); g_web_held: the page holds the input; g_web_back: the stand-in backs out (FRONT_WEB_NONE)
 static uint32_t g_web_reason; static char g_web_url[URL_SIZE];
 static char *g_web_msg[MSG_MAX]; static size_t g_web_msg_n[MSG_MAX]; static int g_web_msg_h, g_web_msg_c;   // messages from the page, oldest at g_web_msg_h
 
@@ -122,20 +123,23 @@ static void web_start(const uint8_t *arg, int sync) {
     pthread_mutex_lock(&g_web_mu);
     if (g_web_state) { front_web_close(); if (g_web_held) dm_input_hold(0); }
     msg_clear(); g_web_held = 0; g_web_reason = 0; g_web_url[0] = 0; g_web_state = 1;
-    g_web_real = web_find(path, dir, sizeof dir) && front_web_open(dir, path, cb, hidden, &o) == 0;
+    int found = web_find(path, dir, sizeof dir), opened = found ? front_web_open(dir, path, cb, hidden, &o) : -1;
+    g_web_real = opened == 0; g_web_back = opened == FRONT_WEB_NONE;
     static int n; if (n++ < 8) {
         if (g_web_real) LOG("web: offline page %s from %s (%s, callback URL %s)", path, dir, hidden ? "hidden until it appears" : "shown", cb);
-        else LOG("web: offline page %s: %s; the stand-in answers (it loads at once and closes when it appears)", path, web_find(path, dir, sizeof dir) ? "no web view (windowless)" : "not found (DM_HTML)");
+        else if (g_web_back) LOG("[RED] web: offline page %s from %s: this platform has no web view; the page closes as if the player pressed B (exit reason 1) when it %s", path, dir, hidden ? "appears" : "opens");
+        else LOG("web: offline page %s: %s; the stand-in answers (it loads at once and closes when it appears)", path, found ? "no web view (windowless)" : "not found (DM_HTML)");
     }
-    if (!g_web_real) msg_push("", 0);   // the stand-in's ready message: the game waits for any message before Appear (the pause menu sends end_sound_load)
+    if (!g_web_real && (!g_web_back || hidden)) msg_push("", 0);   // the stand-in's ready message: the game waits for any message before Appear (the pause menu sends end_sound_load)
     if (g_web_real && !hidden) { g_web_state = 2; g_web_held = 1; dm_input_hold(1); }
+    else if (g_web_back && !hidden) { g_web_state = 2; web_end_locked(1, NULL); }   // shown and backed out of at once
     pthread_mutex_unlock(&g_web_mu);
 }
 static void web_return(void *rv) {   // the ended page's result into the return value; the session is over
     pthread_mutex_lock(&g_web_mu);
     if (rv) { *(uint64_t *)rv = g_web_reason; snprintf((char *)rv + 8, URL_SIZE, "%s", g_web_url); *(uint64_t *)((char *)rv + 8 + URL_SIZE) = g_web_url[0] ? strlen(g_web_url) + 1 : 0; }
     if (g_web_real) front_web_close();
-    msg_clear(); g_web_state = 0; g_web_real = 0; hle_clear_system_event(g_ev_web);
+    msg_clear(); g_web_state = 0; g_web_real = 0; g_web_back = 0; hle_clear_system_event(g_ev_web);
     pthread_mutex_unlock(&g_web_mu);
 }
 static void web_wait_end(void) { pthread_mutex_lock(&g_web_mu); while ((g_web_state == 1 || g_web_state == 2)) pthread_cond_wait(&g_web_cv, &g_web_mu); pthread_mutex_unlock(&g_web_mu); }
@@ -166,8 +170,8 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession6AppearEv", "show the offline HTML page 
         g_web_state = 2; g_web_held = 1; dm_input_hold(1); front_web_show();
     }
     else if (g_web_state == 1 || g_web_state == 2) {
-        static int n; if (n++ < 8) LOG("web::OfflineWebSession::Appear: the stand-in closes at once (no page shown)");
-        g_web_state = 2; web_end_locked(0, NULL);
+        static int n; if (n++ < 8) LOG("web::OfflineWebSession::Appear: the stand-in closes at once (no page shown%s)", g_web_back ? "; backed out of, as with B" : "");
+        g_web_state = 2; web_end_locked(g_web_back ? 1 : 0, NULL);
     }
     pthread_mutex_unlock(&g_web_mu);
     return 1;
@@ -200,13 +204,14 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession11RequestExitEv", "close the offline HTM
 HLE_FORCE("_ZN2nn3web17OfflineWebSession11WaitForExitEPNS0_26OfflineHtmlPageReturnValueE", "wait for the offline HTML page's end: its exit reason and last URL", Result, h_webs_Wait, void *s, void *rv) {
     (void)s; web_wait_end(); web_return(rv); return RES_OK; }
 
-// The page as an applet the calling thread waits for (Octopath Traveler 0 imports it): shown at once; without the page the cut of before (fails)
+// The page as an applet the calling thread waits for (Octopath Traveler 0 imports it): shown at once; without the page the cut of before (fails), without a web view on the platform
+// the page backed out of (exit reason 1, web_start)
 HLE_FORCE("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "offline HTML page in the host's web view, waited for (fails without the page)",
           Result, h_web_Offline, void *rv, const uint8_t *arg) {
     hle_bind_system_event(g_ev_web, 0); hle_clear_system_event(g_ev_web);
     web_start(arg, 1);
-    pthread_mutex_lock(&g_web_mu); int real = g_web_real; pthread_mutex_unlock(&g_web_mu);
-    if (!real) { web_return(NULL); LOG("web::ShowOfflineHtmlPage: no page shown (cut)"); return RES_FAIL; }
+    pthread_mutex_lock(&g_web_mu); int real = g_web_real, back = g_web_back; pthread_mutex_unlock(&g_web_mu);
+    if (!real && !back) { web_return(NULL); LOG("web::ShowOfflineHtmlPage: no page shown (cut)"); return RES_FAIL; }
     web_wait_end(); web_return(rv);
     return RES_OK;
 }

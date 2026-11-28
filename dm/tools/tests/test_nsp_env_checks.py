@@ -78,6 +78,21 @@ class Prereqs(unittest.TestCase):
         self.check(mac=True, sdk_rc=1)
         self.assertFalse(any('iphoneos' in c for c in self.calls))
 
+    def test_tvos_asks_for_the_tvos_sdk_and_compiler(self):   # --platform tvos: the appletvos SDK and its Metal compiler, not the iPhone's
+        with mock.patch.object(nsp, 'DEVICE', 'tvos'):
+            with self.assertRaisesRegex(nsp.BuildError, r'tvOS SDK is not installed.*downloadPlatform tvOS'): self.check(sdk_rc=1)
+            self.check()
+        self.assertIn(['xcrun', '--sdk', 'appletvos', '--show-sdk-version'], self.calls)
+        self.assertIn(['xcrun', '-sdk', 'appletvos', 'metal', '--version'], self.calls)
+        self.assertFalse(any('iphoneos' in c for c in self.calls))
+
+    def test_tvos_has_no_offline_pipeline_archive(self):   # pso_offline.py builds iOS and macOS archives only
+        g = types.SimpleNamespace(get=lambda k, d='': {'pso_mtl4': 'on'}.get(k, d))
+        with mock.patch.object(nsp, 'DEVICE', 'tvos'):
+            self.assertEqual(nsp.ios_gpus('', g), 'none')
+            with self.assertRaisesRegex(nsp.BuildError, 'tvOS'): nsp.ios_gpus('g14p', g)
+        self.assertEqual(nsp.ios_gpus('', g), 'g18p')
+
     def test_translator_runs_once_with_the_scripts_environment(self):
         run = mock.Mock(side_effect=fake_run())
         with tempfile.TemporaryDirectory() as d, mock.patch.object(nsp.subprocess, 'run', run):

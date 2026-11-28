@@ -289,14 +289,34 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
 }
 // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)
 // The alternate stack is released when the thread exits: the pthread key destructor is called at thread exit (disable the alternate stack first, then free). The game frequently starts short-lived threads, and without releasing each one leaks 64 KiB.
+// The alternate stack also carries the handlers that do real work on guest threads (nvn_dirty.c's write-protect faults, hle_thread.c's SIGUSR2 pause), so a guest stack nearly full does not overflow in them.
+// tvOS: its SDK marks sigaltstack unavailable but libsystem exports it, so it is looked up at run time. Without it the handlers run on the thread's own stack (one [RED] line).
+#if TARGET_OS_TV
+typedef int (*altstack_fn)(const stack_t *, stack_t *);
+static altstack_fn g_altstack_fn;
+static pthread_once_t g_altstack_fn_once = PTHREAD_ONCE_INIT;
+static void altstack_fn_init(void) { g_altstack_fn = (altstack_fn)dlsym(RTLD_DEFAULT, "sigaltstack"); }
+static int altstack_set(const stack_t *ss, stack_t *old) {
+    pthread_once(&g_altstack_fn_once, altstack_fn_init);
+    if (!g_altstack_fn) { errno = ENOSYS; return -1; }
+    return g_altstack_fn(ss, old);
+}
+#else
+#define altstack_set sigaltstack
+#endif
 static pthread_key_t g_altstack_key;
 static pthread_once_t g_altstack_once = PTHREAD_ONCE_INIT;
-static void altstack_free(void *p) { stack_t off = {.ss_flags = SS_DISABLE}; sigaltstack(&off, 0); free(p); }
+static void altstack_free(void *p) { stack_t off = {.ss_flags = SS_DISABLE}; altstack_set(&off, 0); free(p); }
 static void altstack_key_init(void) { if (pthread_key_create(&g_altstack_key, altstack_free)) die("altstack key"); }
 void crash_thread_init(void) {
     pthread_once(&g_altstack_once, altstack_key_init);
     if (pthread_getspecific(g_altstack_key)) return;                 // Repeated calls on the same thread do not allocate again
-    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&ss, 0);
+    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536};
+    if (!ss.ss_sp || altstack_set(&ss, 0)) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1)) LOG("[RED] crash: no signal alternate stack (%s): fault handlers run on the faulting thread's own stack", ss.ss_sp ? strerror(errno) : "out of memory");
+        free(ss.ss_sp); return;
+    }
     pthread_setspecific(g_altstack_key, ss.ss_sp);
 }
 void crash_install(void) {

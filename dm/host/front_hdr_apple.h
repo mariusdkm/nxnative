@@ -1,6 +1,7 @@
 // Shared Apple CAMetalLayer HDR/SDR configuration (front_mac.m, front_ios.m; front.h front_layer_hdr):
-//   - SDR (hdr == 0): BGRA8Unorm in kCGColorSpaceSRGB, wantsExtendedDynamicRangeContent = NO
-//   - HDR (hdr != 0): RGBA16Float in kCGColorSpaceExtendedLinearSRGB, wantsExtendedDynamicRangeContent = YES
+//   - SDR (hdr == 0): BGRA8Unorm in kCGColorSpaceSRGB, extended range off
+//   - HDR (hdr != 0): RGBA16Float in kCGColorSpaceExtendedLinearSRGB, extended range on
+// Extended range is wantsExtendedDynamicRangeContent; tvOS lacks it and takes preferredDynamicRange (tvOS 26).
 // All three properties commit together in one CATransaction with actions disabled, and colorspace is set
 // after pixelFormat because Core Animation can assign a format default when pixelFormat changes.
 // Neither mode ever sets colorspace to NULL (which disables colour matching per CAMetalLayer.h).
@@ -14,7 +15,11 @@ static inline void front_hdr_layer_apply(CAMetalLayer *layer, int hdr) {
     if (!layer) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+#if TARGET_OS_TV
+    layer.preferredDynamicRange = hdr ? CADynamicRangeHigh : CADynamicRangeStandard;
+#else
     layer.wantsExtendedDynamicRangeContent = hdr != 0;
+#endif
     layer.pixelFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(hdr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
     layer.colorspace = cs;

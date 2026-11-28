@@ -74,13 +74,17 @@ class HostMSL(unittest.TestCase):
         for d in dirs: (self.root / d).mkdir(parents=True, exist_ok=True)
         (self.root / 'dm/games/game.py').touch()
 
-    def test_mac_and_ios_use_their_deployment_targets(self):
+    def test_mac_ios_and_tvos_use_their_deployment_targets(self):
         self.make()
         minimum = (self.root / 'dm/mac/min_os.mk').read_text().split('MACOS_MIN := ')[1].split()[0]
         self.assertIn(f'-mmacosx-version-min={minimum}', self.compiles()[-1])
         self.make('MSL_SDK=iphoneos')
         self.assertIn('-mios-version-min=26.0', self.compiles()[-1])
         self.assertIn('iphoneos', self.compiles()[-1])
+        self.make('MSL_SDK=appletvos')
+        self.assertIn('-mtvos-version-min=26.0', self.compiles()[-1])
+        self.assertIn('appletvos', self.compiles()[-1])
+        self.assertIn('#define HOST_MSL_SDK "appletvos"', (self.root / 'dm/host/gen/msl-appletvos/host_msl_gen.h').read_text())
 
     def test_compiler_installation_recovers_without_cleaning(self):
         self.env['TEST_METAL_VERSION'] = ''

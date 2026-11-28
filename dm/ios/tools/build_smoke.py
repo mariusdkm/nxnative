@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI build of the production iOS project with synthetic embedded modules.
+"""CI build of the production iOS project (or, with DM_APPLE_SDK=appletvos, the tvOS one) with synthetic embedded modules.
 
 Requires Xcode and XcodeGen; GAME (or DM_GAME) selects the host profile.
 No game files, keys, shaders, signing or device are needed. The resulting app
@@ -25,6 +25,10 @@ def main():
     parser.add_argument('--output', required=True, type=Path, help='new scratch directory for inputs and build products')
     args = parser.parse_args()
     profile = game.load(os.environ.get('GAME') or os.environ.get('DM_GAME'))
+    sdk = os.environ.get('DM_APPLE_SDK') or 'iphoneos'   # as build_ipa.sh: the spec and destination of the app's platform
+    platforms = {'iphoneos': ('project.yml', 'iOS'), 'appletvos': ('project_tvos.yml', 'tvOS')}
+    if sdk not in platforms: sys.exit(f'DM_APPLE_SDK must be iphoneos or appletvos, not {sdk}')
+    spec, destination = platforms[sdk]
     root = args.output.resolve()
     root.mkdir(parents=True)  # Never overwrite an existing project or build.
     ios = REPO / 'dm/ios'
@@ -34,7 +38,8 @@ def main():
     tables.mkdir(parents=True)
     for name in ('Sources', 'tools'):
         (project / name).symlink_to(ios / name, target_is_directory=True)
-    shutil.copyfile(ios / 'project.yml', project / 'project.yml')
+    for name in ('app.yml', spec):
+        shutil.copyfile(ios / name, project / name)
     assets = gen / 'Assets.xcassets'
     assets.mkdir()
     (assets / 'Contents.json').write_text(json.dumps({'info': {'author': 'xcode', 'version': 1}}))
@@ -65,7 +70,7 @@ def main():
     config = run(sys.executable, ios / 'tools/gen_build.py', REPO / 'dm/host', gen, capture=True).stdout
     flags = run(sys.executable, ios / 'tools/gen_embed.py', patched, gen / 'embed.S', *modules, capture=True).stdout.strip()
     (gen / 'dm.xcconfig').write_text(config + f'OTHER_LDFLAGS = $(inherited) $(DM_FRAMEWORKS) {flags}\n')
-    run('xcodegen', 'generate')
+    run('xcodegen', 'generate', '--spec', spec)
 
     # Exercise the real resource-copy phase with tiny, clearly synthetic data.
     romfs = root / 'romfs'
@@ -82,13 +87,13 @@ def main():
     run(sys.executable, ios / 'tools/gen_resources.py', project, romfs, marker,
         shaders, f'b-{chain}', '', derived, chain_h)
     run('xcodebuild', '-project', project / 'DmIOS.xcodeproj', '-scheme', 'DmIOS',
-        '-configuration', 'Release', '-destination', 'generic/platform=iOS',
+        '-configuration', 'Release', '-destination', f'generic/platform={destination}',
         '-derivedDataPath', derived, '-jobs', '3',
         'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=',
         f'DM_XCODE_OUTPUT_ROOT={derived}', f'SYMROOT={derived}/Build/Products',
         f'OBJROOT={derived}/Build/Intermediates.noindex', 'build')
 
-    app = derived / 'Build/Products/Release-iphoneos/DmIOS.app'
+    app = derived / f'Build/Products/Release-{sdk}/DmIOS.app'
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     executable = app / info['CFBundleExecutable']
     if not executable.is_file():
