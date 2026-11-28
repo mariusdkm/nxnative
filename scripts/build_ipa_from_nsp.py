@@ -66,7 +66,8 @@ ROMFS = 'bundle'                        # 'bundle' = the game files go into the 
 SHADER_FILES = False                    # True = an NVN game's shader library goes into the IPA as its separate files, for install tools that cannot copy a large file (AltServer: 2 GiB; the game files
                                         #   then need ROMFS 'separate' too). False = the library is one file, which installs faster and other install tools take whatever its size
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
-PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
+PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'tvos' = the same for the Apple TV (its own shader libraries, sh/tvos, and the tvOS app, built with the appletvos SDK);
+                                        #   'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
@@ -1418,8 +1419,8 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     if mac: del tools['xcodegen']
     gone = [f'{t} ({how})' for t, how in tools.items() if not shutil.which(t, path=env['PATH'])]
     if gone: raise BuildError('tools not found: ' + ', '.join(gone))
-    if not mac: check_ios_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain
-    mtl = subprocess.run(['xcrun', '-sdk', 'macosx' if mac else 'iphoneos', 'metal', '--version'], capture_output=True, text=True, env=env)   # Xcode 26 and later install the Metal toolchain separately
+    if not mac: check_device_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain
+    mtl = subprocess.run(['xcrun', '-sdk', 'macosx' if mac else device_sdk(), 'metal', '--version'], capture_output=True, text=True, env=env)   # Xcode 26 and later install the Metal toolchain separately
     if mtl.returncode: raise BuildError(f'the Metal compiler does not run ({(mtl.stderr.strip().splitlines() or ["no output"])[-1]}): install it with xcodebuild -downloadComponent MetalToolchain')
     if not xlate.exists(): raise BuildError(f'the shader translator is missing from the repository: {xlate}')
     check_translator(xlate, env)
@@ -1427,11 +1428,17 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     if not shutil.which(sc, path=env.get('PATH')): raise BuildError(f'spirv-cross is missing or not executable: {sc}')
 
 
-def check_ios_sdk(env):   # the iOS platform is a separate download in Xcode's Components; xcodebuild, the Metal toolchain and the macOS SDK can be there without it
-    if subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'], capture_output=True, text=True, env=env).returncode == 0: return
+DEVICES = {'ios': ('iphoneos', 'iOS'), 'tvos': ('appletvos', 'tvOS')}   # a device platform: its Apple SDK (DM_APPLE_SDK for ios_metal.py, gen_build.py and build_ipa.sh) and its name
+DEVICE = 'ios'   # the device this build makes the app for (--platform ios or tvos). Its shader libraries go into sh/<DEVICE>: a metallib records its platform (Platform IOS / TVOS in its header)
+def device_sdk(): return DEVICES[DEVICE][0]
+def device_name(): return DEVICES[DEVICE][1]
+
+
+def check_device_sdk(env):   # each device platform is a separate download in Xcode's Components; xcodebuild, the Metal toolchain and the macOS SDK can be there without it
+    if subprocess.run(['xcrun', '--sdk', device_sdk(), '--show-sdk-version'], capture_output=True, text=True, env=env).returncode == 0: return
     dev = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True, env=env).stdout.strip()
-    if 'CommandLineTools' in dev: raise BuildError(f'the selected developer folder is the Command Line Tools ({dev}), which have no iOS SDK: select Xcode with sudo xcode-select -s /Applications/Xcode.app')
-    raise BuildError('the iOS SDK is not installed: install the iOS platform in Xcode → Settings → Components, or with xcodebuild -downloadPlatform iOS')
+    if 'CommandLineTools' in dev: raise BuildError(f'the selected developer folder is the Command Line Tools ({dev}), which have no {device_name()} SDK: select Xcode with sudo xcode-select -s /Applications/Xcode.app')
+    raise BuildError(f'the {device_name()} SDK is not installed: install the {device_name()} platform in Xcode → Settings → Components, or with xcodebuild -downloadPlatform {device_name()}')
 
 
 def check_translator(xlate, env):
@@ -2887,20 +2894,21 @@ def spirv_cross(repo, env=None):   # resolve the same selection the shader tools
 
 def toolchain(repo, env=None):   # Metal is a separate Xcode download: its version and SDK must invalidate reuse too
     return (('cmd', ['xcodebuild', '-version']), ('files', [spirv_cross(repo, env)]),
-            *(('cmd', ['xcrun', '-sdk', sdk, *args]) for sdk in ('macosx', 'iphoneos')
+            *(('cmd', ['xcrun', '-sdk', sdk, *args]) for sdk in ('macosx', device_sdk())
               for args in (['metal', '--version'], ['metallib', '--version'], ['--show-sdk-version'], ['--show-sdk-build-version'])))
 
 
 def prune_stale_chains(sh, chain):
-    """Remove the shader libraries of other chain versions, and their keys, once the build for this one succeeded: sh/cache/b-<old> (Mac), sh/ios/b-<old> (iOS), sh/ios/b-<old>.key and sh/mac-b-<old>.key.
+    """Remove the shader libraries of other chain versions, and their keys, once the build for this one succeeded: sh/cache/b-<old> (Mac), sh/ios/b-<old> and sh/tvos/b-<old> (the devices'), their b-<old>.key and sh/mac-b-<old>.key.
     A chain change translates every shader again into a new b-<chain>/, so each upstream update left another 2 GB for Breath of the Wild (two old folders: 4.4 GB). The host and the packers read only
     b-<chain>/, shader_regressions.py compares this build with the one before it (already done, and the next chain change compares with this one), and the Metal compile cache (metallib/ in sh/cache/cas-<chain>.db, keyed by the MSL)
     holds what the old libraries compiled. Called only after the libraries, their tables and the key are in place, so a stopped or failed build keeps the old ones. Only names of the exact form
     b-<12 hex digits> go (the key files with .key, the Mac's with a mac- prefix), never another entry. A removal that fails is a [RED] line, not an error: the build is done, and the next one tries
     again. Returns the chain versions removed"""
     def listing(d, pat): return [d / n for n in (os.listdir(d) if d.is_dir() else []) if re.fullmatch(pat, n) and n not in (f'b-{chain}', f'b-{chain}.img', f'b-{chain}.key', f'mac-b-{chain}.key')]
-    old = [p for d in (sh / 'cache', sh / 'ios') for p in listing(d, r'b-[0-9a-f]{12}') if p.is_dir()]
-    old += [p for d, pat in ((sh / 'ios', r'b-[0-9a-f]{12}\.key'), (sh, r'mac-b-[0-9a-f]{12}\.key'), (sh / 'cache', r'b-[0-9a-f]{12}\.img(\.part)?'), (sh / 'ios', r'b-[0-9a-f]{12}\.img(\.part)?')) for p in listing(d, pat) if p.is_file()]
+    devices = [sh / d for d in DEVICES]
+    old = [p for d in (sh / 'cache', *devices) for p in listing(d, r'b-[0-9a-f]{12}') if p.is_dir()]
+    old += [p for d, pat in ((sh, r'mac-b-[0-9a-f]{12}\.key'), (sh / 'cache', r'b-[0-9a-f]{12}\.img(\.part)?'), *((d, r'b-[0-9a-f]{12}\.(key|img(\.part)?)') for d in devices)) for p in listing(d, pat) if p.is_file()]
     gone, size = [], 0
     for p in old:
         try: n = tree_size(p)[1] if p.is_dir() else p.stat().st_size; retire(sh.parent, p)
@@ -2978,12 +2986,15 @@ def pack_libraries(sh, chain, pull=None):
             PROG.set(step=step, done=done, total=total, unit='files', note=amount(size, 'B') if size else '')
         return on_progress
     shader_lib.pack(sh / 'cache' / f'b-{chain}', say, on_progress=report('writing the Mac library image'))
-    shader_lib.pack(sh / 'ios' / f'b-{chain}', say, leave_out=pull is False, on_progress=report('writing the iOS library image'))
+    shader_lib.pack(sh / DEVICE / f'b-{chain}', say, leave_out=pull is False, on_progress=report(f'writing the {device_name()} library image'))
 
 
 def ios_gpus(gpu_option, g):
     """The GPU architectures of the iPhone's pipeline archive, as build_ipa.sh gets them (DM_PSO_GPUS): --gpu / PSO_GPUS, else by the profile's pso_gpu (for --gpu: the tokens joined with commas), else g18p for
-    pso_mtl4 on, as build_ipa.sh decides without DM_PSO_GPUS: only the Metal 4 path reads the archive on iOS"""
+    pso_mtl4 on, as build_ipa.sh decides without DM_PSO_GPUS: only the Metal 4 path reads the archive on iOS. tvOS: none, as pso_offline.py makes archives for iOS and macOS only"""
+    if DEVICE != 'ios':
+        if gpu_option not in ('', 'none'): raise BuildError(f'--gpu / PSO_GPUS makes an offline pipeline archive, which dm/gfx/tools/pso_offline.py builds for iOS and macOS only, not for {device_name()}: {gpu_option}')
+        return 'none'
     return gpu_option or ((','.join(g.get('pso_gpu', '').split()) or 'g18p') if g.get('pso_mtl4', 'off') == 'on' else 'none')
 
 
@@ -3007,8 +3018,8 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     per-shader cache (DMSH_CAS) is the full build's, so a later full build reuses this work. It gets no stamp and no c1_full.tsv or cb_extent.tsv, on purpose: beside a stamp the host would take the tables'
     silence on a shader the partial build never saw as proof it is safe (no chain_tables, no shader_regressions, no pruning; the host logs the missing stamp in red at each start)
     pull: an iPhone build's ios_wants_pulling. False neither compiles the pulling libraries nor keeps them in its image; True does not reuse an image without them"""
-    ios, log = sh / 'ios', logs / 'dmsh_build.log'
-    PROG.stage('Mac shaders' if mac else 'iOS shaders')
+    ios, log = sh / DEVICE, logs / 'dmsh_build.log'
+    PROG.stage('Mac shaders' if mac else f'{device_name()} shaders')
     chain = chain_of(repo)
     cache = sh / 'cache'
     misplaced = sh / 'partial-cache.db'
@@ -3070,7 +3081,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     run([py, repo / 'dm/gfx/tools/own_compilers.py', sh / 'pkg', out if seen else sh / 'cache', *(seen or ())], log, env=benv)
     PROG.watch(None)
     if not seen and not chain_tables(py, repo, sh, env, logs, g, chain): raise BuildError(f'no stamped Mac shader outputs in {sh / "cache" / f"b-{chain}"} (inputs.tsv): dmsh_build.py did not finish a full build')
-    what = 'Mac' if mac else 'iOS'
+    what = 'Mac' if mac else device_name()
     n = sum(1 for _ in shader_lib.view(libs).glob('*_b.metallib')) if shader_lib.exists(libs) else 0   # the image dmsh_build.py writes (a folder from an older chain)
     if n == 0: raise BuildError(f'no {what} shader libraries in {libs}')
     say(f'{n} {what} shader libraries ({libs})')
@@ -3138,7 +3149,7 @@ def layer_shaders(py, repo, api, name, roots, sh, key, logs, env, mac, options=(
     target outputs before publishing each stamp.
     Otherwise the old output is deleted first, so a failed run leaves nothing for build_ipa.sh or the host to pick up; the translator's temporary files go to WORK (on the NSP folder's volume)"""
     mac_out = mac_out or sh
-    ios = sh / 'ios'; out = mac_out if mac else ios
+    ios = sh / DEVICE; out = mac_out if mac else ios
     kf, kmac, log = ios / f'{api}.key', mac_out / f'{api}.key', logs / f'{api}_shaders.log'
     def products(d):
         return (d / api / f'{api}_shaders.metallib', d / api / f'{api}_shaders.tsv')
@@ -3158,13 +3169,13 @@ def layer_shaders(py, repo, api, name, roots, sh, key, logs, env, mac, options=(
     if mac:
         require_complete(mac_out, 'Mac')
     else:
-        require_complete(ios, 'iOS')
+        require_complete(ios, device_name())
         require_complete(mac_out, 'Mac')
     log_text = log.read_text(errors='replace')
     m_mac = re.search(r'macosx: (\d+)', log_text)
-    m_ios = re.search(r'iphoneos: (\d+)', log_text)
+    m_ios = re.search(rf'{device_sdk()}: (\d+)', log_text)
     mac_note = f'{int(m_mac.group(1)):,} shaders for the Mac' if m_mac else ''
-    ios_note = f'{int(m_ios.group(1)):,} shaders for the Mac and iOS' if m_ios else ''
+    ios_note = f'{int(m_ios.group(1)):,} shaders for the Mac and {device_name()}' if m_ios else ''
     note = mac_note if mac else ios_note
     if key:
         kmac.write_text(f'{key}\n{mac_note}\n')
@@ -3552,7 +3563,8 @@ def parse_args(argv):
     ap.add_argument('--shader-files', action=argparse.BooleanOptionalAction, help='an NVN game\'s shader library goes into the IPA as its separate files, not as one file, for install tools that cannot copy '
                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'tvos', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); tvos = the same for the Apple TV (tvOS shader libraries and app, the appletvos SDK); '
+                    'mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
@@ -3791,7 +3803,8 @@ def _main(args, cleanup):
     repo = find_repo(here)
     prepare_xcode = args.prepare_xcode or PREPARE_XCODE
     platform = args.platform or PLATFORM
-    if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
+    if platform not in ('ios', 'tvos', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, tvos, mac or mac-app: {platform}')
+    global DEVICE; DEVICE = platform if platform in DEVICES else 'ios'   # a Mac build's device is never built; iOS keeps its defaults (DM_APPLE_SDK iphoneos)
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
     seen_shaders = SEEN_SHADERS if args.seen_shaders is None else args.seen_shaders
@@ -3808,6 +3821,8 @@ def _main(args, cleanup):
     romfs_mode = args.romfs or ROMFS
     if romfs_mode not in ('bundle', 'separate'): raise BuildError(f'ROMFS / --romfs must be bundle or separate: {romfs_mode}')
     if romfs_mode == 'separate' and mac: raise BuildError(f'--romfs separate keeps the game files off the iPhone app: it cannot be combined with --platform {platform}, which runs from the extracted files')
+    if romfs_mode == 'separate' and platform == 'tvos':   # build_ipa.sh refuses DM_COPY_ROMFS=NO for appletvos too
+        raise BuildError('--romfs separate needs a way to send the RomFS image to the app afterwards (scripts/push_romfs.sh over file sharing): an Apple TV app has no Documents folder for it; use --romfs bundle')
     if romfs_mode == 'separate' and not keep: raise BuildError('--romfs separate requires --keep-extracted: the image must remain available for the one-time transfer to the phone')
     shader_files = SHADER_FILES if args.shader_files is None else args.shader_files
     if shader_files and (mac or prepare_xcode): raise BuildError('SHADER_FILES / --shader-files shapes the IPA for install tools that cannot copy a large file: it cannot be combined with ' + (f'--platform {platform}' if mac else '--prepare-xcode, which Xcode installs'))
@@ -3904,9 +3919,10 @@ def _main(args, cleanup):
     versions = [pkg_ver] if (derived or not has_committed_map) else need + ([pkg_ver] if pkg_ver not in need else [])
     work = build_folder(args, nsp_dir, g.id); BUILD_FOLDERS.add(work)
     out_ipa = Path(os.path.expanduser(args.out or OUT_IPA)).resolve() if (args.out or OUT_IPA) else work.parent / g.get('ipa')   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir moved it)
+    if DEVICE != 'ios' and not (args.out or OUT_IPA): out_ipa = out_ipa.with_name(f'{out_ipa.stem}-{DEVICE}.ipa')   # MarioKart8Deluxe-tvos.ipa: never over the game's iPhone IPA
     if shadowed and not (args.out or OUT_IPA): out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
     if mac_pack and (args.out or OUT_IPA) and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
-    project = work / 'xcode/DmIOS.xcodeproj'
+    project = work / ('xcode' if DEVICE == 'ios' else f'xcode-{DEVICE}') / 'DmIOS.xcodeproj'   # the same project name on each device (app.yml); the Apple TV's in a folder of its own, beside the iPhone's
     workspace = Path(os.path.expanduser(args.xcode_workspace or XCODE_WORKSPACE)).resolve() if (args.xcode_workspace or XCODE_WORKSPACE) else nsp_dir.parent / 'NxNative.xcworkspace'
     if prepare_xcode and workspace.suffix != '.xcworkspace': raise BuildError('--xcode-workspace must end in .xcworkspace')
     saved_signing = {}
@@ -3924,7 +3940,7 @@ def _main(args, cleanup):
     xlate = repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
     # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere
     work_tmp = cleanup.enter_context(scratch_work(work / 'tmp', g.id))
-    env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp))
+    env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp), DM_APPLE_SDK=device_sdk())
     logs = work / 'logs'
     check_prereqs(env, xlate, mac)
     picks = pick_nsps(fam, have, versions)
@@ -3997,7 +4013,7 @@ def _main(args, cleanup):
     bundle_id = args.bundle_id or BUNDLE_ID or saved_signing.get('PRODUCT_BUNDLE_IDENTIFIER') or f'org.nxnative.{app:016x}'
     team_id = args.team_id or TEAM_ID or env.get('DM_TEAM_ID') or saved_signing.get('DEVELOPMENT_TEAM') or '0000000000'
     if prepare_xcode:
-        try: xcode_projects.check_bundle_id(workspace, project, bundle_id)
+        try: xcode_projects.check_bundle_id(workspace, project, bundle_id, device_sdk())
         except ValueError as e: raise BuildError(str(e)) from e
     app_version = app_version_of(game, None if nup else base, g, pkg_ver, nup_label, nup_base=fam['base'] if nup else None)
     if mac_pack and not (args.out or OUT_IPA): out_ipa = work.parent / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
@@ -4193,7 +4209,7 @@ def _main(args, cleanup):
         say(f'game project: {project}')
         say(f'Xcode derived data: {work / "xcode-derived-data"}')
         if separate: say_push_romfs(romfs, bundle_id)
-        say('choose the game scheme in Xcode, select your Team and iPhone or iPad, then Run (Release)')
+        say(f'choose the game scheme in Xcode, select your Team and {"the Apple TV" if DEVICE == "tvos" else "iPhone or iPad"}, then Run (Release)')
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Xcode project', patched)
         return
     watch = IpaWatch(repo, work / 'ipa', out_ipa)

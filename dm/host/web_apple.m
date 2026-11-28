@@ -12,6 +12,13 @@
 // only once released. A click or touch on the page focuses what it lands on and presses A there. The page is transparent where it draws nothing, over the game's picture; its
 // 1280x720 is fitted to the game's 16:9 picture. Its sounds follow the host's audio (DM_AUDIO; silent on the Mac by default)
 #include <TargetConditionals.h>
+#if TARGET_OS_TV
+// tvOS has no WebKit, so no web view can show a page: front_web_open says so (FRONT_WEB_NONE) and hle_web.c closes the page as if the player pressed B on it, so the game goes on;
+// hle_web.c's weak defaults stand in for the rest of front.h's front_web_*
+#include "front.h"
+int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts) { (void)dir; (void)path; (void)callback; (void)hidden; (void)opts; return FRONT_WEB_NONE; }
+int front_web_touch(void) { return 0; }   // DmGamepad.m: no page ever takes a touch
+#else
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 typedef UIView DmView;
@@ -502,3 +509,4 @@ void front_web_shot(const char *path) {
 #endif
 }
 void front_web_close(void) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_box) { [g_box close]; g_box = nil; } }); }
+#endif

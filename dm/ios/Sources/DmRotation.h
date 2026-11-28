@@ -6,9 +6,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#if !TARGET_OS_TV   // tvOS has no interface orientations: the TV's screen never turns
 UIInterfaceOrientationMask dm_rotation_vc_mask(void);   // a full-screen view controller's: every orientation under auto (the app's list decides)
 UIInterfaceOrientationMask front_ios_app_orientations(void);   // the app's (application:supportedInterfaceOrientationsForWindow:): under auto its Info.plist list for this device
 void dm_rotation_set(const char *_Nullable value);   // main thread: DM_ROTATION = value (NULL keeps the environment's), and the windows turn to an orientation it allows
+#endif
 #ifdef __cplusplus
 }
 #endif

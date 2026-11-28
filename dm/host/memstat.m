@@ -20,6 +20,11 @@
 #include <os/proc.h>
 #endif
 #include "dm.h"
+#if TARGET_OS_TV
+#define APP_DATA "Library/Caches"   // the container folder the app writes to (dm/ios/Sources/main.m app_data_dir): a tvOS app can write only Library/Caches and tmp
+#else
+#define APP_DATA "Documents"
+#endif
 
 void svc_guest_range(uint8_t **base, size_t *size);
 enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
@@ -218,7 +223,7 @@ static void memstat_start(void) {
     if (!p || !*p) return;
     char *path = NULL;
 #if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; path = malloc(n); if (path) snprintf(path, n, "%s/Documents/%s", getenv("HOME"), p); }   // Relative name → the container's Documents (the container path is not known before launch)
+    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 40; path = malloc(n); if (path) snprintf(path, n, "%s/" APP_DATA "/%s", getenv("HOME"), p); }   // Relative name → the container's APP_DATA (the container path is not known before launch)
     else
 #endif
     path = strdup(p);
@@ -268,7 +273,7 @@ static void thrcpu_start(void) {
     if (!p || !*p) return;
     char *spec = strdup(p);
 #if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; spec = malloc(n); snprintf(spec, n, "%s/Documents/%s", getenv("HOME"), p); }
+    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 40; spec = malloc(n); snprintf(spec, n, "%s/" APP_DATA "/%s", getenv("HOME"), p); }
 #endif
     pthread_t th; pthread_create(&th, NULL, thrcpu_thread, spec); pthread_detach(th);
 }

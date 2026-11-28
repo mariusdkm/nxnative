@@ -1,5 +1,7 @@
 #!/bin/bash
 # Build one unsigned all-in-one IPA: the rewritten modules compiled into the executable, iOS shader libraries at DmIOS.app/msl, and the game files (RomFS) at DmIOS.app/romfs.
+# DM_APPLE_SDK selects the platform: iphoneos (default; the iPhone and iPad app, project.yml) or appletvos (the Apple TV app, project_tvos.yml: tvOS shader libraries in MSL_IOS, the product
+# Release-appletvos/DmIOS.app); both share app.yml and the sources.
 # In IPA mode Xcode skips the large resource copy; tools/pack_ipa.py packs the shader libraries, add-on content and RomFS straight from where they are (no Payload/ copy, nothing through the home disk).
 # In --prepare-xcode mode the generated project copies those resources before Xcode signs it with the team the user selects. IPA mode signs only the executable ad-hoc to carry entitlements; this script never installs anything.
 # Prerequisites: the rewriter (patched directory) and the iOS shader build (IOSOUT) have been run as in the README; Xcode and xcodegen are installed.
@@ -7,7 +9,8 @@
 #   Environment: GAME=game profile (dm/games/<base game title ID>, or one in DM_GAMES_DIR; required), W=the game's work folder (required: <NSP folder>/<title ID>-work, never the home folder), PATCHED / ROMFS / MSL_IOS can each be overridden
 #   DM_COPY_ROMFS=NO leaves the game files (RomFS) out of the IPA, as it does for the Xcode build phase: the package then stays small (a large game's full package can exceed what iOS extracts), and the app takes the files from Documents/romfs.img (scripts/push_romfs.sh); default: they are packed
 #   DM_SHADER_FILES=1 packs an NVN game's shader library as its separate files, msl/b-<chain>/, not as the one file b-<chain>.img, for install tools that cannot copy a large file (AltServer; pack_ipa.py --shader-files); default: off
-#   DM_ENTITLEMENTS=<plist> is the unsigned IPA's entitlements, signed ad-hoc into the executable (relative to the caller's directory; default: Increased Memory Limit; an empty string = none)
+#   DM_ENTITLEMENTS=<plist> is the unsigned IPA's entitlements, signed ad-hoc into the executable (relative to the caller's directory; default: Increased Memory Limit on iOS, none on tvOS,
+#   which has no Increased Memory Limit; an empty string = none)
 #   AOC=add-on content directory (default $W/data/aoc; when it exists it goes to DmIOS.app/aoc/<index>/; an empty string = none), GFXAPI=nvn / vulkan (default: by the shader libraries in MSL_IOS)
 #   The app name is the game name in the base NSP's control data ($W/data/v0/control.nacp, else the one next to the RomFS), the app version is the display version in the packed game's control data (the one next to the RomFS:
 #   nx_extract saves the update's there when an update is packed, else the base game's), the bundle ID is org.nxnative.<base game title ID in lowercase> (DM_DISPLAY_NAME / DM_APP_VERSION / DM_BUNDLE_ID override them);
@@ -31,6 +34,14 @@ esac
 cd "$(dirname "$0")/.." || exit 1
 IOS_SOURCE=$PWD; IOS=$PWD; DM=$(cd .. && pwd)
 t() { echo "[$(date +%T)] $*"; }; die() { t "FAIL: $*"; exit 1; }
+# The platform: its xcodegen spec, Xcode destination, work-folder subfolder and default entitlement (the memory the games' heaps need). tvOS takes none: it has no Increased Memory
+# Limit and needs no Extended Virtual Addressing, which a personal team cannot sign (docs/development.md, Apple TV)
+export DM_APPLE_SDK=${DM_APPLE_SDK:-iphoneos}
+case $DM_APPLE_SDK in
+  iphoneos) SPEC=project.yml; DEST=iOS; PLAT=ios; ENT_KEY=com.apple.developer.kernel.increased-memory-limit ;;
+  appletvos) SPEC=project_tvos.yml; DEST=tvOS; PLAT=tvos; ENT_KEY= ; DM_ENTITLEMENTS=${DM_ENTITLEMENTS-} ;;
+  *) die "DM_APPLE_SDK must be iphoneos or appletvos, not $DM_APPLE_SDK" ;;
+esac
 [ -n "${GAME:-}" ] || die "GAME is not set: GAME=<base game title ID> $0; profiles: $("${DM_PYTHON:-python3}" "$DM/games/game.py" list | awk -F'\t' '{printf "%s (%s)  ", $1, $3}')"
 export GAME; GD=$("${DM_PYTHON:-python3}" "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"   # dm/games/<id>, or a profile in DM_GAMES_DIR (the NSP script's provisional one); the make that gen_build.py runs uses the same GAME
 gp() { "${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" "$1" || die "game profile $GD: $1"; }   # read a key of the game profile
@@ -38,8 +49,10 @@ gp() { "${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" "$1" || die "game pro
 [ -n "${W:-}" ] || die "W is not set: W=<NSP folder>/$GAME-work (the game's work folder) $0"
 PKG=$(gp package)
 if [ -z "${ROMFS:-}" ] && [ -f "$W/data/$PKG/RomFS.img" ]; then ROMFS=$W/data/$PKG/RomFS.img; fi
-PATCHED=${PATCHED:-$W/build/patched_$PKG}; ROMFS=${ROMFS:-$W/data/$PKG/RomFS}; MSL_IOS=${MSL_IOS:-$W/build/ios/dmsh_b}; AOC=${AOC-$W/data/aoc}
+PATCHED=${PATCHED:-$W/build/patched_$PKG}; ROMFS=${ROMFS:-$W/data/$PKG/RomFS}; MSL_IOS=${MSL_IOS:-$W/build/$PLAT/dmsh_b}; AOC=${AOC-$W/data/aoc}
 PREPARE_XCODE=NO; [ "${1:-}" != --prepare-xcode ] || PREPARE_XCODE=YES
+# tvOS has no Files app and no file sharing (AFC), so push_romfs.sh has no way to the app; it reads Library/Caches/romfs.img (main.m app_data_dir), which only devicectl copy reaches
+[ "$PLAT" != tvos ] || [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: an Apple TV app has no Documents folder to push the game files to (push_romfs.sh); pack them into the app"
 OUT_IPA=${1:-$(dirname "$W")/$(gp ipa)}; O=$W/build/ios/pkg; DD=$O/dd
 XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd}
 MARKER=$(gp romfs_marker)
@@ -52,13 +65,13 @@ export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nxnative.$(echo "$GAME" | tr 'A
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
-  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode}
+  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode$([ "$PLAT" = ios ] || echo "-$PLAT")}
   mkdir -p "$IOS" || die "mkdir $IOS"
   IOS=$(cd "$IOS" && pwd)
   [ "$IOS" != "$IOS_SOURCE" ] || die "the per-game Xcode project must be outside dm/ios"
   # Source links follow repository edits; generated files and build products belong to this game only. Linked again each time: a project prepared from another checkout (a removed worktree) follows this one
   for item in Sources tools; do ln -sfn "$IOS_SOURCE/$item" "$IOS/$item" || die "link $item"; done
-  cp "$IOS_SOURCE/project.yml" "$IOS/project.yml" || die "copy project template"
+  for item in app.yml "$SPEC"; do cp "$IOS_SOURCE/$item" "$IOS/$item" || die "copy project template $item"; done
   cd "$IOS" || die "cd $IOS"
   DM_SCHEME_NAME="$(echo "$DM_DISPLAY_NAME" | tr '/:' '__') ($GAME)"   # the scheme file is named after it
 
@@ -192,11 +205,32 @@ if [ "$GFXAPI" = vulkan ]; then MSLDIR=vk; elif [ "$GFXAPI" = gl ]; then MSLDIR=
 mkdir -p Gen/dm/font && "${FONT_PY:-${DM_PYTHON:-python3}}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
   || die "make_shared_fonts.py (pip install fonttools, or FONT_PY=python with fontTools; STD_FONT=a TTF)"
 # App icon: the game's own icon (icon.jpg saved from the control data by nx_extract, the English 256x256 one). DM_ICON can point at another image; by default the icon.jpg next to the RomFS is used.
-# It is scaled to a 1024x1024 PNG in the asset catalog Gen/Assets.xcassets (a single-size app icon; actool generates the other sizes); with neither, no icon is set and the home-screen icon is blank.
-# The catalog is always created (the project always lists it, see project.yml); without an icon it stays empty and DM_APPICON is not set
+# iOS: it is scaled to a 1024x1024 PNG in the asset catalog Gen/Assets.xcassets (a single-size app icon; actool generates the other sizes). tvOS: an Apple TV icon is a layered image stack in
+# a brand assets set, at 400x240 for the home screen and 1280x768 for the App Store (tvos_icon). With neither image, no icon is set and the home-screen icon is blank.
+# The catalog is always created (the project always lists it, see app.yml); without an icon it stays empty and DM_APPICON is not set
+tvos_icon() {   # <image> <brand assets folder>: per size, the icon fitted onto black in front of the icon stretched over the whole size (the back layer must be opaque)
+  local B=$2 I='"info":{"author":"xcode","version":1}' n w h L s
+  for s in "App Icon:400:240" "App Icon - App Store:1280:768"; do
+    IFS=: read -r n w h <<< "$s"; L=$B/$n.imagestack
+    mkdir -p "$L/Front.imagestacklayer/Content.imageset" "$L/Back.imagestacklayer/Content.imageset" || return 1
+    printf '{"layers":[{"filename":"Front.imagestacklayer"},{"filename":"Back.imagestacklayer"}],%s}\n' "$I" > "$L/Contents.json"
+    printf '{%s}\n' "$I" | tee "$L/Front.imagestacklayer/Contents.json" > "$L/Back.imagestacklayer/Contents.json"
+    sips -s format png --resampleHeightWidthMax $((h * 4 / 5)) "$1" --out "$L/Front.imagestacklayer/Content.imageset/a.png" > /dev/null 2>&1 &&
+      sips -p "$h" "$w" --padColor 000000 "$L/Front.imagestacklayer/Content.imageset/a.png" > /dev/null 2>&1 &&
+      sips -s format jpeg -z "$h" "$w" "$1" --out "$L/Back.imagestacklayer/Content.imageset/a.jpg" > /dev/null 2>&1 &&
+      [ -s "$L/Front.imagestacklayer/Content.imageset/a.png" ] && [ -s "$L/Back.imagestacklayer/Content.imageset/a.jpg" ] || return 1
+    printf '{"images":[{"filename":"a.png","idiom":"tv","scale":"1x"}],%s}\n' "$I" > "$L/Front.imagestacklayer/Content.imageset/Contents.json"
+    printf '{"images":[{"filename":"a.jpg","idiom":"tv","scale":"1x"}],%s}\n' "$I" > "$L/Back.imagestacklayer/Content.imageset/Contents.json"
+  done
+  printf '{"assets":[{"filename":"App Icon.imagestack","idiom":"tv","role":"primary-app-icon","size":"400x240"},{"filename":"App Icon - App Store.imagestack","idiom":"tv","role":"primary-app-icon","size":"1280x768"}],%s}\n' "$I" > "$B/Contents.json"
+}
 ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
-if [ -f "$ICON" ]; then
+if [ -f "$ICON" ] && [ "$PLAT" = tvos ]; then
+  tvos_icon "$ICON" Gen/Assets.xcassets/AppIcon.brandassets || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
+  echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
+  t "app icon: $ICON"
+elif [ -f "$ICON" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
   # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked
   sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
@@ -204,18 +238,18 @@ if [ -f "$ICON" ]; then
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"
 else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
-# A prepared Xcode project is signed in Xcode, so it asks for the Increased Memory Limit capability the bigger games need (see the README); DM_ENTITLEMENTS=another plist, or empty for none.
-# The unsigned IPA carries the same request in its executable's ad-hoc signature below; the install tool replaces that signature.
+# A prepared Xcode project is signed in Xcode, so it asks for the memory capability the bigger games need (see the README: Increased Memory Limit; none on tvOS);
+# DM_ENTITLEMENTS=another plist, or empty for none. The unsigned IPA carries the same request in its executable's ad-hoc signature below; the install tool replaces that signature.
 if [ "$PREPARE_XCODE" = YES ] && [ -n "${DM_ENTITLEMENTS-default}" ]; then
   if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" Gen/DmIOS.entitlements || die "copy DM_ENTITLEMENTS"
   else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-    '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > Gen/DmIOS.entitlements || die "entitlements"; fi
+    "<plist version=\"1.0\"><dict><key>$ENT_KEY</key><true/></dict></plist>" > Gen/DmIOS.entitlements || die "entitlements"; fi
   echo "CODE_SIGN_ENTITLEMENTS = Gen/DmIOS.entitlements" >> Gen/dm.xcconfig
   t "entitlements: $(plutil -convert json -o - Gen/DmIOS.entitlements)"
 fi
 # DM_COPY_ROMFS=NO also for the prepared project: its Copy game resources phase (stage_resources.sh) then leaves the game files out and writes the image's identity; Gen/dm.xcconfig is made again by every run
 [ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
-xcodegen generate -q > /dev/null || die "xcodegen"
+xcodegen generate --spec "$SPEC" -q > /dev/null || die "xcodegen"
 plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
 PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
 if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
@@ -243,14 +277,14 @@ if [ "$PREPARE_XCODE" = YES ]; then
   exit 0
 fi
 
-t "xcodebuild (Release, unsigned, iPhone + iPad)"
+t "xcodebuild (Release, unsigned, $([ "$PLAT" = tvos ] && echo 'Apple TV' || echo 'iPhone + iPad'))"
 mkdir -p "$O"
-xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
+xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination "generic/platform=$DEST" -derivedDataPath "$DD" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
   DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
   || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
 # SYMROOT and OBJROOT above keep the unsigned build separate from the interactive Xcode app.
-APP=$DD/Build/Products/Release-iphoneos/DmIOS.app
+APP=$DD/Build/Products/Release-$DM_APPLE_SDK/DmIOS.app
 [ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"
 
 # Straight from the sources: the app without its signature, and without the folders an app built before pack_ipa.py still has (DerivedData keeps resources that left the project;
@@ -265,7 +299,7 @@ if [ -n "${DM_ENTITLEMENTS-default}" ]; then
   ENT=$O/DmIOS.entitlements
   if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" "$ENT" || die "copy DM_ENTITLEMENTS"
   else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-    '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > "$ENT" || die "entitlements"; fi
+    "<plist version=\"1.0\"><dict><key>$ENT_KEY</key><true/></dict></plist>" > "$ENT" || die "entitlements"; fi
   EXE=$APP/DmIOS; [ ! -f "$APP/Info.plist" ] || EXE=$APP/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist") || die "CFBundleExecutable of $APP"
   xattr -cr "$EXE" 2> /dev/null   # codesign refuses a file with a resource fork, Finder information or quarantine attributes
   codesign --force --sign - --entitlements "$ENT" "$EXE" || die "ad-hoc signature with the entitlements"

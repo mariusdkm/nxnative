@@ -9,6 +9,23 @@ import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
+private extension View {
+    /// The cloud-save folder pick: the system's document picker. tvOS has none (no Files app, no iCloud Drive folder to choose), so the launcher there offers no cloud saves
+    @ViewBuilder func cloudFolderPicker(isPresented: Binding<Bool>, picked: @escaping (Result<URL, Error>) -> Void) -> some View {
+        #if os(tvOS)
+        self
+        #else
+        fileImporter(isPresented: isPresented, allowedContentTypes: [.folder], onCompletion: picked)
+        #endif
+    }
+}
+
+// Settings a front end on the TV cannot act on: it never turns (Rotation) and has no touch controls (Touch feedback)
+#if os(tvOS)
+private let tvAbsent: Set<String> = ["DM_ROTATION", "DM_TOUCH_HAPTICS"]
+#else
+private let tvAbsent: Set<String> = []
+#endif
 
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
 /// Cloud saves too). The host brings the save in from there when the game starts and
@@ -73,7 +90,7 @@ private struct LauncherView: View {
         }
         .preferredColorScheme(.dark)
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
-        .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
+        .cloudFolderPicker(isPresented: $pickingCloudFolder) { result in
             switch result {
             case .success(let url):
                 if dm_store_cloud_saves(url) {
@@ -114,9 +131,15 @@ private struct LauncherView: View {
         // Rotation turns the screen as soon as it is picked, before Play (front_ios.m dm_rotation_set); the saved pick at once when the screen shows
         .onAppear {
             refreshCloudSaves()
-            if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
+            rotate(m.values["DM_ROTATION"])
         }
-        .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
+        .onChange(of: m.values["DM_ROTATION"]) { _, v in rotate(v) }
+    }
+
+    private func rotate(_ value: String?) {
+        #if !os(tvOS)   // tvOS has no orientations (DmRotation.h)
+        if let value { dm_rotation_set(value) }
+        #endif
     }
 
     private func refreshCloudSaves() {
@@ -158,6 +181,7 @@ private struct LauncherView: View {
             } footer: {
                 Text("Brings back all settings this game was tested with.")
             }
+            #if !os(tvOS)   // tvOS has no document picker to choose an iCloud Drive folder with (cloudFolderPicker)
             // The background save check reads the selected folder until it returns.
             CloudSavesSection(
                 checking: checking,
@@ -166,6 +190,7 @@ private struct LauncherView: View {
                 choose: { pickingCloudFolder = true },
                 clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
             )
+            #endif
             if PrewarmUpload.available {
                 Section { PrewarmUploadSetting() }
             }
@@ -177,7 +202,11 @@ private struct LauncherView: View {
                 }
             }
         }
+        #if os(tvOS)
+        .listStyle(.grouped)   // tvOS has no inset grouped list
+        #else
         .listStyle(.insetGrouped)
+        #endif
         .contentMargins(.horizontal, 12, for: .scrollContent)
     }
 
@@ -253,7 +282,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     let dir = getenv("DM_APP_DM").map { URL(fileURLWithPath: String(cString: $0)) } ?? Bundle.main.resourceURL?.appendingPathComponent("dm")
     guard let url = dir?.appendingPathComponent("launcher.json"), let data = try? Data(contentsOf: url) else { return false }
     guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return false }
-    let model = LauncherModel(file.settings)
+    let model = LauncherModel(file.settings.filter { !tvAbsent.contains($0.env) })
     gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
     if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }
     let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()

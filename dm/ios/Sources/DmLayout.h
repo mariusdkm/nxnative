@@ -10,11 +10,13 @@ typedef struct { CGRect game, controls; BOOL separated, topSafeOnly; } DmLayout;
 // Rotation (DM_ROTATION, a launcher and in-game menu setting): auto, landscape or portrait. auto gives `automatic`: every orientation for the view controllers, so the app's own list
 // decides, and for the app (front_ios_app_orientations) its Info.plist list for the device: the phone's two landscapes, the iPad's four. landscape locks the two landscapes, portrait
 // upright (upside down too where the device has it: an iPad, not a Face ID iPhone)
+#if !TARGET_OS_TV   // tvOS has no interface orientations (DmRotation.h)
 static inline UIInterfaceOrientationMask dm_rotation_mask(const char *_Nullable value, UIInterfaceOrientationMask automatic) {
     if (value && !strcmp(value, "landscape")) return UIInterfaceOrientationMaskLandscape;
     if (value && !strcmp(value, "portrait")) return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
     return automatic;
 }
+#endif
 
 static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets insets, BOOL duo) {
     return duo && bounds.size.height > bounds.size.width ? UIEdgeInsetsMake(insets.top, 0, 0, 0) : insets;
@@ -92,6 +94,9 @@ static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_arrange(UIView *view, DmLayout layout);
 void dm_gamepad_reset(void);
+#if TARGET_OS_TV
+void front_tv_game_input(bool game);   // front_ios.m: true = the controllers' presses go to the game only, false = UIKit takes them (the in-game menu)
+#endif
 void dm_gamepad_opmode_changed(void);   // the console mode changed (the in-game menu, a TV): the Tap layout exists only in handheld mode
 
 NS_ASSUME_NONNULL_END

@@ -8,7 +8,7 @@
 
 static uintptr_t guest_lo, guest_hi;
 int dm_guest_as_contains(uintptr_t a) { return a >= guest_lo && a < guest_hi; }
-static int held, signals, closes, expect_hidden, on_host;
+static int held, signals, closes, expect_hidden, on_host, no_view;
 static atomic_int opened;
 static char root[] = "/tmp/nxnative-web-stack-XXXXXX";
 void dm_input_hold(int on) { held = on; }
@@ -21,7 +21,7 @@ int front_web_open(const char *dir, const char *path, const char *callback, int 
     assert(opts->repeat_delay == 0 && opts->repeat_pulse == 0);
     on_host = !dm_guest_as_contains((uintptr_t)__builtin_frame_address(0));
     atomic_store(&opened, 1);
-    return 0;
+    return no_view ? FRONT_WEB_NONE : 0;   // no_view: a platform without a web view (tvOS)
 }
 void front_web_show(void) {}
 void front_web_send(const char *msg, size_t n) { (void)msg; (void)n; }
@@ -84,6 +84,17 @@ int main(void) {
     assert(!pthread_join(thread, NULL));
     assert(on_host && !held && signals == 3 && closes == 3);
     assert(*(uint64_t *)result == 4 && result[8] == 0 && *(uint64_t *)(result + 0x1008) == 0);
+    // A platform without a web view closes the page as the player's B: at once when waited for, at Appear when it started hidden (after the ready message).
+    no_view = 1; atomic_store(&opened, 0);
+    assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_OK);
+    assert(!held && signals == 4 && closes == 3 && *(uint64_t *)result == 1 && result[8] == 0);
+    expect_hidden = 1;
+    assert(call_web(NULL, &ev, arg, guest_hi, hle_force_h_webs_Start.fn) == RES_OK && signals == 4);
+    size_t got = 1; char msg[8];
+    assert(h_webs_Recv(NULL, &got, msg, sizeof msg) == 1 && got == 0);
+    assert(h_webs_Appear(NULL) == 1 && !held && signals == 5);
+    assert(h_webs_Wait(NULL, result) == RES_OK && *(uint64_t *)result == 1 && !g_web_state && closes == 3);
+    no_view = 0; expect_hidden = 0;
     // Missing pages keep the established failure result, including on a small guest stack.
     assert(!unlink(file));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_FAIL);

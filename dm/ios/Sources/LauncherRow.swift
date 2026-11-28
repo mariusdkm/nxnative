@@ -20,6 +20,16 @@ struct SettingRow: View {
                 set: { m.values[s.env] = String(format: "%.2f", $0) })
     }
     private var percentage: String { m.rangeLabel(s, rangeValue.wrappedValue) }
+    #if os(tvOS)
+    private var rangeSteps: [Double] {   // the values a slider would stop at, low to high
+        let lo = s.min ?? 0, hi = s.max ?? 1, step = s.step ?? 0.05
+        return stride(from: 0.0, through: ((hi - lo) / step).rounded(), by: 1).map { lo + $0 * step }
+    }
+    private var rangeStep: Binding<Double> {   // the step nearest the value (a saved 1.0 is the step 1.00)
+        Binding(get: { let v = rangeValue.wrappedValue; return rangeSteps.min { abs($0 - v) < abs($1 - v) } ?? v },
+                set: { rangeValue.wrappedValue = $0 })
+    }
+    #endif
 
     private var settingLabel: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -39,6 +49,14 @@ struct SettingRow: View {
                 }
                 .pickerStyle(.menu)
             case "range":
+                #if os(tvOS)   // tvOS has no slider: the range's steps as a menu, which the focus engine works
+                Picker(selection: rangeStep) {
+                    ForEach(rangeSteps, id: \.self) { Text(m.rangeLabel(s, $0)).tag($0) }
+                } label: {
+                    settingLabel
+                }
+                .pickerStyle(.menu)
+                #else
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         settingLabel
@@ -49,6 +67,7 @@ struct SettingRow: View {
                         .accessibilityLabel(s.label)
                         .accessibilityValue(percentage)
                 }
+                #endif
             default:
                 Toggle(isOn: Binding(get: { (m.values[s.env] ?? s.def) == s.onValue }, set: { m.values[s.env] = $0 ? s.onValue : s.offValue })) {
                     settingLabel

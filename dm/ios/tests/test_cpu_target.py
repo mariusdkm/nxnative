@@ -24,9 +24,9 @@ def macros(mcpu):
 
 class CpuTarget(unittest.TestCase):
     def targets(self):
-        project = (REPO / 'dm/ios/project.yml').read_text()
+        project = (REPO / 'dm/ios/app.yml').read_text()   # the spec both platforms share
         check = (REPO / 'dm/ios/tools/compile_check.py').read_text()
-        found = {'project.yml': re.findall(r'-mcpu=([\w-]+)', project), 'compile_check.py': re.findall(r"-mcpu=([\w-]+)", check)}
+        found = {'app.yml': re.findall(r'-mcpu=([\w-]+)', project), 'compile_check.py': re.findall(r"-mcpu=([\w-]+)", check)}
         for where, cpus in found.items(): self.assertEqual(len(cpus), 1, f'{where}: one -mcpu, found {cpus}')
         return {where: cpus[0] for where, cpus in found.items()}
 

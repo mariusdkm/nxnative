@@ -331,6 +331,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_fs.c` section 8 makes `clonefile` fail with `ENOTSUP` (read-only mount, one front-end notice, committed save unchanged, writable again once cloning works) and deletes save folders holding a symlink to a folder outside the save (the target keeps its files).
 - **Found on:** [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) 1.05 during a Mac run with its save folder on a Journaled HFS+ external drive. [PR #662](https://github.com/seedds/nxnative/pull/662).
 
+### The Apple TV refuses writes in Application Support
+
+- **Symptom:** on an Apple TV the game reports that its save failed (Mario Kart 8 Deluxe: "Save failed"), and no `log.txt`, `mem.tsv` or `pso_user.tsv` appears in the app's container.
+- **Cause:** the iOS app keeps its data in `Documents` (main.m `app_data_dir`: the save, the log, the pipeline list, the guest's files). A tvOS app has no `Documents`, and `Library/Application Support`, where its data went, refuses writes: in its container a tvOS app may write only `Library/Caches` and `tmp`. The `freopen` of the refused `log.txt` failed and closed stderr too, so no log appeared at all.
+- **Fix:** on tvOS the app's data folder is `Library/Caches` (`dm/ios/Sources/main.m` `app_data_dir` with `NSCachesDirectory`, `dm/host/memstat.m` `APP_DATA`); iOS keeps `Documents`. Copying files to and from it on the Mac: [development.md, Apple TV](../development.md#apple-tv).
+- **Open:** tvOS may purge `Library/Caches` when the device runs short of storage, and the save with it; the host keeps a copy of the save as each launch starts from it (`save-backups/`), in the same folder. Not seen in a day of runs on 89 GB free.
+- **Check:** on the Apple TV, the game commits its two saves (`save commit #1`, `#2`, swapped atomically into `Library/Caches/save`), and the next launch's backup line shows it starting from the file an earlier session wrote.
+- **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#apple-tv), Apple TV 4K 3rd generation (tvOS 27.2.1).
+
 ### Save data size queries
 
 - **Symptom:** SIGSEGV at address 0 in `nn::fs::GetSaveDataSizeMax`, about 13 minutes into a new game; or a game that computes usable save space as `size - journal` from `nn::fs::GetSaveDataSize` sees `0 MB` and a `0 KB` per-slot budget (or repeats `ExtendSaveData` because extensions are not remembered).

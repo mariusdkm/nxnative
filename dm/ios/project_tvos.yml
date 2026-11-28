@@ -1,0 +1,11 @@
+# tvOS project (xcodegen): the Apple TV app (build_ipa.sh with DM_APPLE_SDK=appletvos), on the spec both platforms share (app.yml) and the same sources: the front end guards what
+# tvOS lacks with TARGET_OS_TV. No Files app, orientations, status bar or external display, so none of the iPhone's keys.
+include: [app.yml]
+targets:
+  DmIOS:
+    templates: [DmApp]
+    platform: tvOS
+    settings:
+      TARGETED_DEVICE_FAMILY: "3"
+    dependencies:
+      - sdk: AVKit.framework   # UIWindow.avDisplayManager, an AVKit category (front_ios.m front_tv_match_60); the host Makefile's frameworks (Gen/dm.xcconfig) have no AVKit

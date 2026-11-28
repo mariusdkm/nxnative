@@ -1192,7 +1192,7 @@ class Default(unittest.TestCase):
                 with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting):
                     scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting,
                              'g': types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get),
-                             're': re, 'BuildError': RuntimeError}
+                             're': re, 'BuildError': RuntimeError, 'DEVICE': 'ios'}   # an iPhone build (tvOS: test_nsp_env_checks.py)
                     exec(block, scope)
                     self.assertEqual(scope['gpus'], explicit or setting or expected)
 
