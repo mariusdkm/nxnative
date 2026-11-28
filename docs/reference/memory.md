@@ -861,3 +861,26 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Where it does not help:** a game that renders into a depth attachment this large: the same standalone program fails a load-and-draw pass into 12288x12288, scissored or not. Ocarina of Time only samples its 12288x12288 texture.
 - **Check:** `t_zero_depth` (Depth16 and Depth32F from 17x5 to 16384x129, with levels, layers and a cube, poisoned and read back as zero on the GPU, and the number of copies a level takes; under the Metal validation layer). With the clear pass, its copy counts fail.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (PR #2306: an M3 Pro, where about half the save loads ended at the 32-failures stop; 203 runs on its build with copies for depth textures of 16 MB and more, and a retry throttle not landed here, none failed).
+
+### Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit
+
+- **Symptom:** on an Apple TV 4K (A15, a Jetsam limit of 2,060 MB, measured with a probe app), docked Mario Kart 8 Deluxe was ended for memory at or within 2 s of its race's GO: no `CRASH` line, the log just stops, and the `DM_MEMSTAT` footprint climbs to 2.0 GB.
+- **Cause:** past the GO the A15's GPU needed 18-21 ms a frame, so the game's dynamic resolution moved almost every frame (1829…1911 × 1029…1075). Each size is a new render-target set (~45 MB), most of it at shifted pool offsets ([Render targets that move with the dynamic resolution get new Metal memory each time](rendering.md#render-targets-that-move-with-the-dynamic-resolution-get-new-metal-memory-each-time)): only a target at an unchanged offset joins its predecessor's heap ([Live resolution variants share physical image storage](rendering.md#live-resolution-variants-share-physical-image-storage)), so that join alone does not hold the footprint. Memory the game can no longer read stayed for seconds:
+  - the covered sets, for 3 s unused ([Render targets drawn over stayed while their texture objects lived](rendering.md#render-targets-drawn-over-stayed-while-their-texture-objects-lived));
+  - 125-205 MB of recycled heaps waiting, for 3 s and up to 256 MB;
+  - 16 frame-scratch blocks (260 MB) a peak of frames in flight had made, for 600 submissions ([Per-frame arena blocks made for every submission in flight](#per-frame-arena-blocks-made-for-every-submission-in-flight)).
+
+  A Mac or an iPhone with 6 GB never comes near: their GPU holds the resolution still (about 6 ms a frame on an A20 Pro).
+- **Fix:** general (`nvn_mtl.m` `mem_tight_update`, `g_mem_tight`), iOS and tvOS only. Under 768 MB to the process's memory limit (`MEM_TIGHT_ROOM`; `os_proc_available_memory`, read when each submission begins), all three wait much less:
+  - covered render targets go after 0.1 s unused, checked every 0.1 s (`TU_IDLE_TIGHT`, `TU_EVERY_TIGHT`);
+  - recycled heaps wait 0.2 s, 64 MB at most (`RH_IDLE_TIGHT_NS`, `RH_CAP_TIGHT`);
+  - idle frame-scratch blocks go after 30 submissions (`ARENA_IDLE_TIGHT`).
+
+  A covered target holds no bytes the game can read back (the covering one wrote them, as on the console), so the shorter wait only costs a remake when the game binds one again. The first time it applies, the log says `[mem] N MB to the memory limit: …`.
+- **Check:** on the Apple TV, docked, a whole 50cc race with the TV at 60 Hz (see [A 50 Hz TV shows 50 of the game's 60 frames](frame-rate.md#a-50-hz-tv-shows-50-of-the-games-60-frames)):
+  - tight mode at 743 MB of room;
+  - 921 big textures made and 6.3 GB released over the run, 109 made again;
+  - peak footprint 1,590 MB (loading), 1,260-1,300 MB in the race; no kill.
+
+  With covered targets going after 0.3 s, checked every 0.2 s, and the heaps and blocks at their normal waits, at 50 Hz, the race lived 1-2 s past the GO (peak 2,036 MB). The passing run had both the 60 Hz TV and the waits above, so it does not tell how much each did. `make -C dm/gfx/tests GAME=<id> check_t_dead_targets` covers the release path, which the shorter wait leaves unchanged.
+- **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#apple-tv) 4.0.1 with the Booster Course DLC, Apple TV 4K 3rd generation (AppleTV14,1, tvOS 27.2.1).

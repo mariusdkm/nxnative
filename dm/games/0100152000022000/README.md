@@ -1,6 +1,6 @@
 # Mario Kart 8 Deluxe (`0100152000022000`)
 
-Updates 4.0.0 (v1441792) and 4.0.1 (v1507328) over the base game, SDK 4.4.0, the oldest SDK until [Bayonetta 2](../01007960049A0000/README.md)'s 3.6.0. Nintendo's sead / agl / gsys engine with NintendoWare (G3d, Ui2d, Vfx, Atk) and Pia networking, on NVN. Modules `main`, `subsdk0` (the SDK's movie library: the menus' H.264 previews) and `sdk`. RomFS is mostly Yaz0-compressed SARC (`.szs`), BFRES models and BNTX textures, which the game reads itself. Plays on the iPhone (A20 Pro): 60 fps docked with about 6 ms of GPU time a frame, a 2.4 GB footprint with 3.7 GB of headroom, no audio underruns. Mii heads draw nothing (no firmware); see [Miis](#miis).
+Updates 4.0.0 (v1441792) and 4.0.1 (v1507328) over the base game, SDK 4.4.0, the oldest SDK until [Bayonetta 2](../01007960049A0000/README.md)'s 3.6.0. Nintendo's sead / agl / gsys engine with NintendoWare (G3d, Ui2d, Vfx, Atk) and Pia networking, on NVN. Modules `main`, `subsdk0` (the SDK's movie library: the menus' H.264 previews) and `sdk`. RomFS is mostly Yaz0-compressed SARC (`.szs`), BFRES models and BNTX textures, which the game reads itself. Plays on the iPhone (A20 Pro): 60 fps docked with about 6 ms of GPU time a frame, a 2.4 GB footprint with 3.7 GB of headroom, no audio underruns. Plays on an Apple TV 4K (A15) too, under its 2 GB memory limit and with transcoded textures ([Apple TV](#apple-tv)). Mii heads draw nothing (no firmware); see [Miis](#miis).
 
 The 4.0.1 build has the same `subsdk0` and `sdk` build IDs as 4.0.0 and a different `main` build ID. This profile has no build-specific function patches. [A 4.0.1 iPhone report](https://github.com/seedds/nxnative/issues/281) covers the title, menus and a complete three-lap Grand Prix race after the shared notification-wait fix. A second 4.0.1 build from current upstream, with Booster Course DLC and a derived profile, completed a full race on an iPhone 15 Pro Max (iOS 27.0.1) and on a Mac. The registered profile's combined shader tables and Mac build passed shader and pipeline prebuild checks; gameplay on a build made from this registered profile has not yet been tested. A build from the registered profile needs both update NSPs in the input folder.
 
@@ -85,6 +85,24 @@ When the other game quits, it logs `lan: http removed 192.0.2.11 reason=gone`. I
 
 The Mac launcher only asks for access, so it never logs `discovery http`, and nothing is advertised under its name.
 
+## Apple TV
+
+Plays on an Apple TV 4K 3rd generation (A15, tvOS 27.2.1; 2026-11-28): boot, the title, the Mii pick, the menus, and a 50cc Grand Prix race to its end, in both modes, with the Booster Course DLC on 4.0.1. The build is the NSP script's `--platform tvos --prepare-xcode` ([development.md, Apple TV](../../../docs/development.md#apple-tv)), signed with a free personal team. The 13 GB app installs over the network (about 9 minutes the first time, seconds for a rebuild).
+
+- **Current: textures** are transcoded at upload ([GPUs without BC textures](../../../docs/reference/rendering.md#gpus-without-bc-textures)), and the pictures match the Mac's.
+- **Current: memory.** Both modes stay under the Apple TV's Jetsam limit; the guest's 4 GB lives in files (`DM_GUEST_FILE`). Handheld peaks at 1,428 MB (loading) and makes 50 big textures over one race. Docked, the dynamic resolution moves; its footprint, its big textures and what keeps it under the limit are in [Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit](../../../docs/reference/memory.md#render-memory-the-game-no-longer-reads-held-for-seconds-near-an-apple-tvs-2-gb-limit).
+- **Current: frame rate.** 60 fps with dips, with the TV at 60 Hz ([A 50 Hz TV shows 50 of the game's 60 frames](../../../docs/reference/frame-rate.md#a-50-hz-tv-shows-50-of-the-games-60-frames)). Means of 300-frame windows:
+
+  | | Handheld 720p | Docked 1080p, dynamic |
+  |---|---|---|
+  | frame time p50 / p95 | 17.2 / 20.3 ms | 16.9 / 19.8 ms |
+  | GPU p50 / p95 | 13.6 / 16.9 ms | 12.1 / 14.4 ms |
+  | windows with GPU p95 over 16.7 ms | 48 of 79 | 23 of 50 |
+  | refreshes with no new frame | 6.7 % | 5.1 % |
+
+  The dips are the GPU's, so docked, whose resolution gives way, is a little smoother.
+- **Current: saves** go to `Library/Caches`, and a later launch starts from them ([The Apple TV refuses writes in Application Support](../../../docs/reference/services.md#the-apple-tv-refuses-writes-in-application-support)). Open: a check in the game's own menus that the progress was kept.
+
 ## Found on this game
 
 - [LAN rooms across nxnative devices](../../../docs/reference/services.md#lan-rooms-across-nxnative-devices).
@@ -105,6 +123,7 @@ The Mac launcher only asks for access, so it never logs `discovery http`, and no
 - **2P hung on its 2P screen until the window lost and regained focus (resolved, GitHub issue #550):** the game applies the controller applet's answer only after the InFocus notification that follows a library applet, and with one controller it reopened the applet on an answer a Switch never gives: [Library applets take the application's focus](../../../docs/reference/services.md#library-applets-take-the-applications-focus). Checked on the Mac with 4.0.0, headless: two players (player 2 reported by a test build) reach the 2P character select, which takes input; one player goes back to the engine class menu. Leaving 2P and entering it again in one session did not hang before the fix either (reported, not traced).
 - **Race and result layout archives left out of the shader split (resolved, GitHub issue #640):** since the split's archive budget came in, it counted the one Yaz0 layout archive in `UI/<lang>/race.sarc`, `tv.sarc` and `UI/cmn/tv_result.sarc` twice and stopped a registered build at `[RED] 14 file(s) could not be read` (28 with 4.0.1): [A Yaz0 member that expands is not overlap](../../../docs/reference/shaders.md#a-yaz0-member-that-expands-is-not-overlap). With the fix all 14 files of 4.0.0 read (4 shaders in `tv_result.sarc`, all also found in other files), and the split of 4.0.0 with the DLC finishes with no `[RED]` line and the same 29,650 shaders, package and tables as before.
 - **Save-write failure isolation (resolved; host regression):** the separate device and account saves make this game a relevant two-save case. Failure state, recovery and commit synchronization now belong to each backing transaction: [Save-write failures stay with their backing transaction](../../../docs/reference/services.md#save-write-failures-stay-with-their-backing-transaction).
+- **Apple TV (resolved):** [The Apple TV refuses writes in Application Support](../../../docs/reference/services.md#the-apple-tv-refuses-writes-in-application-support) ("Save failed"), [A 50 Hz TV shows 50 of the game's 60 frames](../../../docs/reference/frame-rate.md#a-50-hz-tv-shows-50-of-the-games-60-frames), and [Render memory the game no longer reads held for seconds near an Apple TV's 2 GB limit](../../../docs/reference/memory.md#render-memory-the-game-no-longer-reads-held-for-seconds-near-an-apple-tvs-2-gb-limit) (docked ended at the race's GO). See [Apple TV](#apple-tv).
 
 General host changes first needed here; each applies to every game:
 
