@@ -35,6 +35,8 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "../tex/nvn_fmt_mtl.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
+#include "../tex/nvn_bctc.h"
+#include "../tex/nvn_bctc_gpu.h"
 #include "nvn_builtin.h"
 #include "host_msl.h"
 #include "nvn_dirty.h"
@@ -152,6 +154,9 @@ static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name,
 static id<MTLLibrary> host_lib(const char *name, NSError **e) { return host_lib_from(nil, name, e); }
 static NSMutableArray *g_l3_gpu_leaks;
 static int g_nvn_deswz_gpu;
+// The GPU has no BC texture formats (A16 and older Apple GPUs; DM_NO_BC=1 acts as such a GPU on any): BC textures are stored in ETC2 / EAC / ASTC and their blocks transcoded
+// where they reach the GPU (bctc_kind; docs/reference/rendering.md, "GPUs without BC textures"). Set once by mtl_init
+static int g_no_bc;
 static id<MTLCommandQueue> g_q;
 static id<MTL4CommandQueue> g_q4;
 // The present's own queue (DM_PRESENT_QUEUE=1 or ab, off by default): a present waits there for its drawable, which the display can hold back for a refresh or more.
@@ -1301,9 +1306,19 @@ static void mtl_init_once(void) {
         MLOG("[RED] Metal device %s has no Metal 4 (%s%s%s): the classic part only, nothing is presented (enough for a run-time shader capture)", g_dev.name.UTF8String, no4, *why ? ": " : "", why);
         return;
     }
-    // BC textures are created and uploaded as BC, with no decompression path (dm/gfx/tex/README.md); without BC the first one aborts in Metal's descriptor validation mid-game
-    // (GitHub issue #704: an iPhone 15, A16). The iOS front end refuses such a device before the launcher (main.m); this stops every other route at the device, with the reason
-    if (!g_dev.supportsBCTextureCompression) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String); }
+    // A GPU without BC textures (GitHub issue #704; docs/reference/rendering.md, "GPUs without BC textures"). The Vulkan and GL layers (mtl_device_classic) make BC textures of
+    // their own, which nothing transcodes: there such a device still stops here, with the reason. DM_NO_BC=1 makes any GPU take this path (on a Mac, to test it)
+    {
+        const char *nb = getenv("DM_NO_BC"); int forced = nb && *nb && strcmp(nb, "0");
+        g_no_bc = forced || !g_dev.supportsBCTextureCompression;
+        if (g_no_bc && atomic_load_explicit(&g_classic_ok, memory_order_relaxed))
+            { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no BC texture formats%s, which the Vulkan and GL layers use and do not transcode: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String, forced ? " (DM_NO_BC)" : ""); }
+        if (g_no_bc) {
+            if (nvn_bctc_gpu_init(g_dev)) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no BC texture formats and the BC transcoding kernel (dm/gfx/msl/bctc.metal) cannot be made", g_dev.name.UTF8String); }
+            nvn_fmt_set_bc(0);
+            MLOG("[RED] Metal device %s has no BC texture formats%s: BC textures are transcoded at upload, BC1-BC5 into ETC2 / EAC, BC6H / BC7 and 3D ones into ASTC 4x4", g_dev.name.UTF8String, forced ? " (DM_NO_BC=1)" : "");
+        }
+    }
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
     g_alloc_n = 3;
     for (int i = 0; i < 3; i++) {
@@ -3857,7 +3872,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[183];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[189];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -3874,6 +3889,11 @@ static const pfv_pair g_pfv_srgb[] = {
     {MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB},
     {MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB},
     {MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB},
+    // the formats BC textures are transcoded into on a GPU without BC (bctc_kind) that Metal views as their sRGB twin without the format-view usage (checked under the API validation
+    // layer on an M1 Pro); ETC2 RGB8A1 needs the usage, so it upgrades as other formats do
+    {MTLPixelFormatETC2_RGB8, MTLPixelFormatETC2_RGB8_sRGB},
+    {MTLPixelFormatEAC_RGBA8, MTLPixelFormatEAC_RGBA8_sRGB},
+    {MTLPixelFormatASTC_4x4_LDR, MTLPixelFormatASTC_4x4_sRGB},
 };
 // The linear format of an sRGB one (the other half of its g_pfv_srgb pair), or MTLPixelFormatInvalid for a format that is not sRGB
 static MTLPixelFormat pf_srgb_linear(MTLPixelFormat pf) {
@@ -4322,9 +4342,13 @@ static int tex_2d_size_exceeds_limit(const tex_t *t) {
     // Apple10 raised the 2D limit to 32768. Keep the existing bounds for other targets.
     return size > 32768 || t->d.target != NVN_TEXTURE_TARGET_2D || ![g_dev supportsFamily:MTLGPUFamilyApple10];
 }
+// The transcoding of a BC texture's blocks on a GPU without BC formats (nvn_bctc_kind), 0 for any other texture or a GPU with BC. Every buffer-to-texture copy into such a texture
+// carries the guest's BC blocks and goes through the transcoder; its host texture never holds them, so what reads them back takes them from its storage (bctc_in_storage).
+// The paths: docs/reference/rendering.md, "GPUs without BC textures"
+static int bctc_kind(const tex_t *t) { return g_no_bc ? nvn_bctc_kind(t->d.format, t->d.target == NVN_TEXTURE_TARGET_3D) : 0; }
 static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     uint32_t pf = 0; uint8_t swz[4];
-    if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) { RED_ONCE(0, "texture format %#x has no Metal equivalent (first case)", t->d.format); return nil; }
+    if (!nvn_fmt_to_mtl_tex(t->d.format, t->d.target == NVN_TEXTURE_TARGET_3D, &pf, swz) || !pf) { RED_ONCE(0, "texture format %#x has no Metal equivalent (first case)", t->d.format); return nil; }
     // Catch dimensions that would cause Metal's descriptor validation to abort.
     if (tex_2d_size_exceeds_limit(t) || t->d.depth > 2048) { RED_ONCE(71, "texture size exceeds Metal limits: %u×%u×%u levels %u format %#x target %d (first case ser=%llu)", t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.format, t->d.target, (unsigned long long)t->serial); return nil; }
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
@@ -4395,7 +4419,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
 // In-place upgrade: when the original texture was not created with PixelFormatView (off by default, to keep Apple GPU lossless compression) but a different-format view is needed, create a new one with the original spec + PixelFormatView, copy over every slice × level, and replace the registration.
 // Count: across the 4 screens character select / camp / wilderness / combat, 17473 textures needed a different-format view 0 times, so this is a fallback and does not rely on predicting which textures need it
 // The same upgrade adds render-target usage for a whole-level clear (clear_tex) of a texture made without it: Monster Hunter Rise clears a 32x80 packaged one
-static void tex_zero_fill(id<MTLTexture> mt);
+static void tex_zero_fill(id<MTLTexture> mt, int kind);
 static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextureUsage add, MTLPixelFormat view_pf) {
     id holder = tex_get(t->serial);
     // A serial may hold a storage-sharing view of the asked texture, or the asked texture may be that view. Rebuild the view on the upgraded parent with its original mip range.
@@ -4424,7 +4448,7 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
     if (!reinterpret) { if (base_meta) objc_setAssociatedObject(upgraded, &g_tex_meta_key, base_meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC); res_add(upgraded); }
     id<MTLTexture> upgraded_view = nil;
     int copy_src = !backing && fam_is_valid(base);
-    if (!backing && !copy_src) tex_zero_fill(upgraded);
+    if (!backing && !copy_src) tex_zero_fill(upgraded, bctc_kind(t));
     id<MTL4ComputeCommandEncoder> b = copy_src ? blit() : nil;   // shared backing already contains the pixels; copying it onto itself would overlap; an invalid compressed family member is zeroed instead
     NSUInteger slices = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
     for (NSUInteger l = 0; copy_src && l < base.mipmapLevelCount; l++) {
@@ -4604,6 +4628,7 @@ typedef struct {
     MTLOrigin at;   // where in the level (a sparse texture's tile, sparse_sync); 0 otherwise
     __unsafe_unretained id<MTLTexture> tsrc;   // the image is copied from this texture's same slice and level instead of from src (up_copy_add); kept by g_up_views
     uint8_t t2b, bar;   // t2b: the region `size` at `at` of tsrc's slice and level goes into src at off (row, image) instead (up_t2b_add); bar: behind a barrier after the copies before it
+    uint16_t bctc;   // the source holds BC blocks of a texture stored without BC: transcoded in place before the copy (bctc_kind, up_blit_add_bc)
 } up_blit;
 static up_blit *g_up_blits; static int g_nup_blits, g_up_blitcap;
 static NSMutableArray *g_up_texs, *g_up_views;   // Targets and temporary integer-write views kept through their upload
@@ -4626,6 +4651,14 @@ static int up_lost_take(id tex) {   // This texture's upload was dropped: take i
     if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
 }
 static void up_diag(void);
+static id<MTLBuffer> up_param_alloc(size_t *off);
+// The BC blocks of an upload copy's source transcoded in place, on the upload batch's encoder (the block sizes are equal: a kind that grows takes the CPU, pkg_upload_)
+static void up_bctc(id<MTL4ComputeCommandEncoder> b, const up_blit *x) {
+    size_t poff; id<MTLBuffer> prm = up_param_alloc(&poff);
+    uint32_t nbx = (uint32_t)((x->size.width + 3) / 4), nby = (uint32_t)((x->size.height + 3) / 4), nbz = (uint32_t)MAX(x->size.depth, (NSUInteger)1);
+    if (nvn_bctc_gpu_encode_m4(b, g_up_ct, prm, poff, x->src, x->off, x->row, x->image, x->src, x->off, x->row, x->image, nbx, nby, nbz, x->bctc))
+        RED_ONCE(183, "BC transcoding of an upload not encoded (kind %#x, %lux%lu texels): the texture holds the BC blocks as they are", x->bctc, (unsigned long)x->size.width, (unsigned long)x->size.height);
+}
 static void up_flush(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
@@ -4634,10 +4667,16 @@ static void up_flush(void) {
     }
     id<MTL4ComputeCommandEncoder> b = g_nup_blits ? g_up_ce = [g_up_cb computeCommandEncoder] : nil;
     if (b) [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+    // BC blocks for textures stored without BC (up_blit.bctc): transcoded where they lie, after the barrier above (which orders the deswizzles that wrote them) and before the copies;
+    // a copy behind a barrier of its own reads what an earlier copy of the batch wrote (up_t2b_add), and is transcoded in its place
+    int nbc = 0;
+    for (int i = 0; b && i < g_nup_blits; i++) if (g_up_blits[i].bctc && !g_up_blits[i].bar) { up_bctc(b, &g_up_blits[i]); nbc++; }
+    if (nbc) [b barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     id<MTLTexture> from = nil;
     for (int i = 0; b && i < g_nup_blits; i++) {
         up_blit *x = &g_up_blits[i];
-        if (x->bar) [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        if (x->bar) [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        if (x->bar && x->bctc) { up_bctc(b, x); [b barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice]; }
         if (x->t2b) { enc_b_copy_texture_buffer(b, x->tsrc, x->slice, x->level, x->at, x->size, x->src, x->off, x->row, x->image); continue; }
         if (!x->tsrc) { enc_b_copy_buffer_texture(b, x->src, x->off, x->row, x->image, x->size, x->dst, x->slice, x->level, x->at); continue; }
         // The source may be the target of this encoder's earlier copies (a texture uploaded and replaced within one batch)
@@ -4860,6 +4899,10 @@ static void up_copy_add(id<MTLTexture> src, MTLSize size, id<MTLTexture> dst, NS
 }
 static void up_blit_add(id<MTLBuffer> src, size_t off, size_t row, size_t image, MTLSize size,
                         id<MTLTexture> dst, NSUInteger slice, NSUInteger level) { up_blit_add_at(src, off, row, image, size, dst, slice, level, MTLOriginMake(0, 0, 0)); }
+// The same with BC blocks in src for a texture stored without BC (kind: bctc_kind, 0 for none): transcoded in src at the flush (up_bctc), so src must be staging of the batch's own
+static void up_blit_add_bc(int kind, id<MTLBuffer> src, size_t off, size_t row, size_t image, MTLSize size, id<MTLTexture> dst, NSUInteger slice, NSUInteger level, MTLOrigin at) {
+    up_blit_add_at(src, off, row, image, size, dst, slice, level, at); g_up_blits[g_nup_blits - 1].bctc = (uint16_t)kind;
+}
 
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, MTLTextureUsage keep, id<MTLTexture> prev, const void *span, uint64_t since, unsigned *taken);
 static int g_direct_upload_on = -1; static uint64_t g_direct_uploads, g_direct_dispatches;
@@ -5105,6 +5148,9 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         *stamp = nvn_dirty_now();
         if (sparse) nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else nvn_dirty_protect(t->mem, t->L.size); }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    // A BC texture on a GPU without BC: its blocks are transcoded in the staging, in place on the GPU (up_blit_add_bc); a 3D BC1 / BC4 one, whose 8-byte blocks become 16-byte ASTC
+    // blocks, on the CPU into staging of the larger blocks
+    int bk = bctc_kind(t), bkb = bk ? nvn_bctc_dst_bytes(bk) : bpb;
     unsigned layers = (t->d.target == 4 || t->d.target == 9) ? t->d.depth : t->d.target == 8 ? 6 : t->d.target == 3 ? t->d.height : 1;   // a cube array's depth counts layer-faces (tex_desc)
     // Taken after the stamp and the protect: a write that lands from here on faults and is found at the next look
     uint8_t *need = NULL; unsigned nimg = (unsigned)d.mipmapLevelCount * layers, nup = 0;
@@ -5117,7 +5163,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
         unsigned n = layers; if (need) { n = 0; for (unsigned y = 0; y < layers; y++) n += need[l * layers + y]; }
-        total += (size_t)((w + bw - 1) / bw) * bpb * ((h + bh - 1) / bh) * z * n;
+        total += (size_t)((w + bw - 1) / bw) * bkb * ((h + bh - 1) / bh) * z * n;
     }
     g_bp_up_bytes += total;
     void *mb; uint64_t mo;
@@ -5133,7 +5179,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         up_begin(); src_batch = g_up_seq;
         if (!sp_pages_gpu(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, spt, 0)) { free(spt); spt = NULL; }
     }
-    int use_gpu = !linear && !rb_shift && g_nvn_deswz_gpu && (sparse ? spt != NULL : upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));
+    int use_gpu = !linear && !rb_shift && g_nvn_deswz_gpu && bkb == bpb && (sparse ? spt != NULL : upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));
     t_tex_upload_lookup = 0;
     if (g_nvn_deswz_gpu && !use_gpu && !sparse && !rb_shift && !linear) RED_ONCE(40, "swizzled texture storage is not in a memory pool; falling back to the CPU");
     if (use_gpu) {
@@ -5183,7 +5229,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
                 size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
                 if (nvn_deswz_gpu_encode_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, src_buf_off, mo, sparse, &t->d, l, y, stg, stg_off + off, pitch)) { enc_ok = 0; break; }
-                up_blit_add(stg, stg_off + off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
+                up_blit_add_bc(bk, stg, stg_off + off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l, MTLOriginMake(0, 0, 0));
                 off += pitch * rows * z;
             }
         }
@@ -5220,20 +5266,27 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     int zb = zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94; if (zb) { g_zb_ser = t->serial; g_zb_n = (int)MIN(d.mipmapLevelCount, 16u); memset(g_zb, 0, sizeof g_zb); memset(g_zb_tot, 0, sizeof g_zb_tot); }
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
-        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh, dpitch = (size_t)((w + bw - 1) / bw) * bkb;
         for (unsigned y = 0; y < layers; y++) {
             if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
+            uint8_t *o = (uint8_t *)stg.contents + off;
             if (linear) {   // one 2D level (linear_fit): rows of the storage's stride, the same pitch GetStorageSize counts
                 size_t srow = tex_linear_row(t);
                 if (l || y || z != 1 || !srow || rows > t->L.size / srow) { RED_ONCE(153, "linear texture upload: %ux%u format %#x target %d levels %u is not one 2D level of rows (stride %zu)", t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, srow); break; }
-                for (size_t r = 0; r < rows; r++) linear_copy_row((uint8_t *)stg.contents + off + r * pitch, src, t->L.size, r * srow, pitch);
-            } else if (nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
-            if (rb_shift) rb_swap_rows((uint8_t *)stg.contents + off, pitch, rows, z, pitch, pitch * rows, rb_shift);
-            if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = pitch * rows * z / 16;
+                for (size_t r = 0; r < rows; r++) linear_copy_row(o + r * pitch, src, t->L.size, r * srow, pitch);
+            } else if (bkb != bpb) {   // blocks that grow: deswizzled aside, then transcoded into the staging
+                uint8_t *tmp = malloc(pitch * rows * z ? pitch * rows * z : 1);
+                if (!tmp || nvn_deswizzle(&t->d, l, y, src, tmp, pitch)) { free(tmp); RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+                nvn_bctc_cpu(bk, tmp, pitch, pitch * rows, o, dpitch, dpitch * rows, (uint32_t)(pitch / bpb), (uint32_t)rows, z);
+                free(tmp);
+            } else if (nvn_deswizzle(&t->d, l, y, src, o, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+            if (bk && bkb == bpb) nvn_bctc_cpu(bk, o, pitch, pitch * rows, o, pitch, pitch * rows, (uint32_t)(pitch / bpb), (uint32_t)rows, z);
+            if (rb_shift) rb_swap_rows(o, pitch, rows, z, pitch, pitch * rows, rb_shift);
+            if (zb && l < 16) { const uint64_t *q = (const uint64_t *)o; size_t nb = pitch * rows * z / 16;
                 for (size_t i = 0; i < nb; i++) g_zb[l] += !(q[2 * i] | q[2 * i + 1]);
                 g_zb_tot[l] += (uint32_t)nb; }
-            up_blit_add(stg, off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
-            off += pitch * rows * z;
+            up_blit_add(stg, off, dpitch, dpitch * rows, MTLSizeMake(w, h, z), mt, y, l);
+            off += dpitch * rows * z;
         }
     }
     free(part); free(need);
@@ -5640,7 +5693,7 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
     // the content: protected before it is read, as any packaged texture's, so a later CPU write shows (nvn_dirty_sparse_writes, sparse_look). A shared slot is the memory at p, which the
     // game may remap away from this place on its own thread at any moment: the content is read from p, not through the page table, so it is never kept under another memory's key
     if (p) nvn_dirty_protect_sparse(p, SP_TILE); else nvn_sparse_protect_tile(t->pool, a, n);
-    int bw = c->bw, bh = c->bh, bpb = c->bpb;
+    int bw = c->bw, bh = c->bh, bpb = c->bpb, bk = bctc_kind(t);   // bk: BC blocks transcoded in the staging (a sparse texture is 2D: the block sizes are equal)
     if (is_tail) {
         c->tail = realloc_or_die(c->tail, n, "the sparse tail copy");
         nvn_sparse_copy(t->pool, c->tail, a, n);
@@ -5648,6 +5701,7 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
             uint32_t w, h; tex_lsize(t, tl, &w, &h, NULL); size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
             sp_stg(c, pitch * rows);
             if (nvn_deswizzle_from(&t->d, tl, y, c->tail, y * s->layer_size + s->tail_off, (uint8_t *)c->stg.contents + c->stg_off, pitch)) { RED_ONCE(147, "sparse tail level %u of format %#x not decoded", tl, t->d.format); break; }
+            if (bk) nvn_bctc_cpu(bk, (uint8_t *)c->stg.contents + c->stg_off, pitch, pitch * rows, (uint8_t *)c->stg.contents + c->stg_off, pitch, pitch * rows, (uint32_t)(pitch / bpb), (uint32_t)rows, 1);
             up_blit_add_at(c->stg, c->stg_off, pitch, pitch * rows, MTLSizeMake(w, h, 1), c->tex, y, tl, MTLOriginMake(0, 0, 0)); c->stg_off += (pitch * rows + 255) & ~(size_t)255;
         }
     } else {
@@ -5655,6 +5709,7 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
         sp_stg(c, SP_TILE);
         uint32_t wb, rows; size_t tpitch = (size_t)(s->tw / bw) * bpb;   // a tile's row of blocks: 64 KB / its block rows
         if (nvn_deswizzle_tile(&t->d, l, tx, ty, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, &wb, &rows)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
+        if (bk && wb && rows) nvn_bctc_cpu(bk, (uint8_t *)c->stg.contents + c->stg_off, tpitch, tpitch * rows, (uint8_t *)c->stg.contents + c->stg_off, tpitch, tpitch * rows, (uint32_t)(tpitch / bpb), rows, 1);
         if (wb && rows) up_blit_add_at(c->stg, c->stg_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
         c->stg_off += SP_TILE;
         if (p) sp_tl_of(*sl - 1)->stamp = c->stamp;   // taken before the protection above
@@ -5787,7 +5842,8 @@ static id<MTLTexture> sparse_gpu_make(const tex_t *t) {
 // (296 MB) and a 4096x4096 Depth32Float at each save load, and half its loads there ended at the 32-failures stop (res_top_once; PR #2306). Stencil formats keep the clear load actions
 // (a plain buffer copy cannot write a combined depth-stencil texture), as do multisample ones.
 // Multisample colour textures use a clear load action too, per layer (a buffer copy cannot write samples): Rune Factory 5 loads its new 1920×1080 two-sample RG11B10F scene target without
-// clearing it and blends into it, and Metal's undefined content gave a green background that kept the silhouettes of moving characters. Block-compressed formats are not filled by this path.
+// clearing it and blends into it, and Metal's undefined content gave a green background that kept the silhouettes of moving characters. Block-compressed formats are not filled by this path,
+// except those a BC texture is stored in on a GPU without BC (kind: bctc_kind), whose zero blocks are not the zero BC block's picture (bctc_zero_buf).
 static size_t mtl_pf_bytes(MTLPixelFormat pf) {
     switch ((int)pf) {
         case 10: case 11: case 12: case 13: case 14: return 1;                                   // R8
@@ -5815,7 +5871,23 @@ static id<MTLBuffer> zero_buf(size_t need) {
     return zb;
 }
 static uint64_t g_tex_zeroed;
-static void tex_zero_fill(id<MTLTexture> mt) {
+// A texture stored without BC starts as the zero BC block transcoded (nvn_bctc_zero): an all-zero ASTC block is an error block, and the texture would be magenta where the game sees
+// black. Copied from a buffer of that block over and over, one per kind, kept as zero_buf is, at least one level-0 row of blocks long
+static id<MTLBuffer> bctc_zero_buf(int kind, size_t need) {
+    enum { NK = 32 };
+    static __strong id<MTLBuffer> bufs[NK]; static int kinds[NK], nk;
+    int i = 0; while (i < nk && kinds[i] != kind) i++;
+    if (i < nk && bufs[i].length >= need) return bufs[i];
+    if (i == nk) { if (nk == NK) return nil; kinds[nk++] = kind; }
+    uint8_t blk[16]; nvn_bctc_zero(kind, blk); size_t db = (size_t)nvn_bctc_dst_bytes(kind), n = MAX(need, (size_t)256 << 10) / 16 * 16;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared]; if (!b) return nil;
+    for (size_t o = 0; o + db <= n; o += db) memcpy((uint8_t *)b.contents + o, blk, db);
+    res_add(b);
+    if (bufs[i]) defer_obj_release(bufs[i]);
+    bufs[i] = b;
+    return b;
+}
+static void tex_zero_fill(id<MTLTexture> mt, int kind) {
     static int warned;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;   // the upload batch belongs to the submit thread only
     MTLTextureType tt = mt.textureType;
@@ -5861,6 +5933,24 @@ static void tex_zero_fill(id<MTLTexture> mt) {
         [g_up_ce setArgumentTable:g_up_ct]; [g_up_texs addObject:mt];
         if (!g_cb) up_flush();
         if (multisample && !depth && !stencil) { static int ms; if (!ms++) MLOG("new-texture zeroing: multisample colour textures are cleared in a render pass (first %lux%lu format %lu, %lu samples)", (unsigned long)mt.width, (unsigned long)mt.height, (unsigned long)pf, (unsigned long)mt.sampleCount); }
+        return;
+    }
+    if (kind) {   // by copies of whole rows of blocks; a region of a compressed format is whole blocks or reaches the level's edge
+        size_t db = (size_t)nvn_bctc_dst_bytes(kind);
+        id<MTLBuffer> zb = bctc_zero_buf(kind, (mt.width + 3) / 4 * db); if (!zb) return;
+        NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+        up_begin();
+        for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) {
+            NSUInteger w = MAX(mt.width >> l, 1u), h = MAX(mt.height >> l, 1u), z = tt == MTLTextureType3D ? MAX(mt.depth >> l, 1u) : 1;
+            NSUInteger row = (w + 3) / 4 * db, brows = (h + 3) / 4, step = MAX((NSUInteger)1, MIN(brows, zb.length / row));
+            for (NSUInteger slice = 0; slice < slices; slice++) for (NSUInteger d = 0; d < z; d++) for (NSUInteger y = 0; y < brows; y += step) {
+                NSUInteger n = MIN(step, brows - y);
+                up_blit_add_at(zb, 0, row, row * n, MTLSizeMake(w, MIN(n * 4, h - y * 4), 1), mt, slice, l, MTLOriginMake(0, y * 4, d));
+            }
+        }
+        [g_up_texs addObject:mt];
+        if (!g_cb) up_flush();
+        static int once; if (!once++) MLOG("new-texture zeroing: a BC texture stored without BC starts as the zero BC block transcoded (first Metal format %lu)", (unsigned long)pf);
         return;
     }
     if (tt == MTLTextureTypeTextureBuffer) return;
@@ -7175,7 +7265,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         // Initialize the whole family, including storage outside a first-used small resolution. Only a new heap is zeroed; later descriptors alias its existing bytes.
         id<MTLTexture> zero = largest == d ? mt : [owner->heap newTextureWithDescriptor:largest offset:0];
         if (!zero) return nil;
-        objc_setAssociatedObject(zero, &g_image_heap_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC); tex_zero_fill(zero);
+        objc_setAssociatedObject(zero, &g_image_heap_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC); tex_zero_fill(zero, bctc_kind(t));
     }
     return mt;
 }
@@ -7535,7 +7625,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
         if (!mt) mt = image_texture(t, d);
         if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
         if (!mt) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
-            if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill(mt); }
+            if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill(mt, bctc_kind(t)); }
                 tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
         if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
     }
@@ -7968,6 +8058,17 @@ static int tex_storage_dst(const tex_t *t);
 static int mtl_fmt_depth(MTLPixelFormat f); static size_t mtl_pf_block_bytes(MTLPixelFormat pf); static int mtl_fmt_block(MTLPixelFormat f);
 static id<MTL4ComputeCommandEncoder> dispatch_enc(void); static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt);
 static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_t drow, size_t dimg, size_t wb, size_t rows, size_t nz, int shift);
+// BC blocks for a texture stored without BC (bctc_kind) transcoded on the GPU in the replay's command order, or moved as they are (nvn_bctc_copy_kind): nbx x nby x nbz blocks from
+// src (rows row, images img bytes apart) into dst, which may be src when the block sizes are equal. The next copy (blit) is ordered after it. 0 when it could not be encoded: a buffer
+// copy into the texture then takes the BC blocks as they are, a compressed alias's copy and a readback are left out
+static int bctc_gpu(int kind, id<MTLBuffer> src, size_t so, size_t row, size_t img, uint32_t nbx, uint32_t nby, uint32_t nbz, id<MTLBuffer> dst, size_t doff, size_t drow, size_t dimg) {
+    id<MTLBuffer> pb; size_t po = arena_alloc(64, &pb);
+    blit_raw();   // as a copy: the render pass ends and deferred inline updates of src land first
+    id<MTL4ComputeCommandEncoder> e = dispatch_enc();
+    if (!nvn_bctc_gpu_encode_m4(e, g_ct, pb, po, src, so, row, img, dst, doff, drow, dimg, nbx, nby, nbz, kind)) return 1;
+    RED_ONCE(184, "BC transcoder kernel not encoded (kind %#x, %ux%ux%u blocks): a buffer copy into the texture takes the BC blocks as they are, a compressed alias's copy or a readback is left out", kind, nbx, nby, nbz);
+    return 0;
+}
 static uint64_t g_gsb_stores, g_gsb_bytes;
 void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g_gsb_bytes; }   // hle_nvn.c's power line
 static int gsb_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_GPU_STORAGE"); on = !e || atoi(e) != 0; if (!on) MLOG("DM_NVN_GPU_STORAGE=0: what the GPU writes into a texture is not written into its storage"); } return on; }
@@ -8072,6 +8173,7 @@ static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a
 // After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host texture mt
 static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) {
     if (!n || !mt || !gsb_target(t)) return;
+    if (bctc_kind(t)) { gsb_missed(t, level, "a texture stored without BC holds transcoded blocks, not the game's BC"); return; }
     if (!gsb_host_ok(t, mt) || level >= mt.mipmapLevelCount) { gsb_missed(t, level, "the host texture does not hold its bytes"); return; }
     gsb_geo g; if (gsb_geom(t, level, slice, n, r, &g) || (16 % g.bpb)) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
     if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return;
@@ -8094,6 +8196,22 @@ static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsign
     if (r->xoffset < 0 || r->yoffset < 0 || r->xoffset % bw || r->yoffset % bh || gsb_geom(t, level, slice, n, r, &g)
         || (uint32_t)((r->width + bw - 1) / bw) * g.bpb != g.xb1 - g.xb0 || (uint32_t)((r->height + bh - 1) / bh) != g.rows) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
     gsb_swz(t, &g, n, src - (g.xb0 & 15u), row, img);
+}
+// Whether a texture stored without BC (bctc_kind) has the game's BC blocks in its storage, the one place it has them (its host texture holds ETC2 / EAC / ASTC blocks): when the GPU
+// has written none of it (gws_owned), or when the host stores what the GPU writes into it there (gsb_target: the guest's bytes of a buffer copy, copy_b2t; a compressed alias's blocks,
+// bcp_blocks; a shadow's, bcrt_flush). A texture copy from another such texture is not stored (gsb_store says so with a red line)
+static int bctc_in_storage(const tex_t *t) { return t->mem && (gsb_target(t) || !gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)); }
+// Level `level`, layer `layer` (of a 3D texture: all the level's planes, *rows block rows apart) of a texture's storage deswizzled on the GPU in the replay's command order, as the
+// storage is at that point, into the frame arena: its offset in *buf, rows of *pitch bytes. -1 when it cannot be: storage in no pool's buffer, a sparse pool, no GPU deswizzle
+static ssize_t storage_deswz(const tex_t *t, unsigned level, unsigned layer, __strong id<MTLBuffer> *buf, size_t *pitch, size_t *rows) {
+    void *mb; uint64_t mo; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    if (!g_nvn_deswz_gpu || !bpb || !t->mem || (t->pool && nvn_sparse_pool(t->pool)) || !mtl_addr((uint64_t)(uintptr_t)t->mem, t->L.size, &mb, &mo)) return -1;
+    uint32_t w, h, z; tex_lsize(t, level, &w, &h, &z);
+    *pitch = (size_t)((w + bw - 1) / bw) * bpb; *rows = (h + bh - 1) / bh;
+    size_t off = arena_alloc(*pitch * *rows * z, buf); id<MTLBuffer> pb; size_t po = arena_alloc(64, &pb);
+    blit_raw();   // as a copy: the render pass ends and deferred inline updates land first
+    if (nvn_deswz_gpu_encode_m4(dispatch_enc(), g_ct, pb, po, (__bridge id<MTLBuffer>)mb, 0, mo, 0, &t->d, level, layer, *buf, off, *pitch)) return -1;
+    return (ssize_t)off;
 }
 // slice: the attachment's first slice, or of a 3D texture its depth plane (gsb_store stores a 3D texture's planes from there on)
 static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, NSUInteger slice, int att) {
@@ -8157,7 +8275,14 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
 // is left out (a pass with no attachment at all skips its draws), with a red line
 static int mtl_fmt_block(MTLPixelFormat f) { return (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) || (f >= MTLPixelFormatPVRTC_RGB_2BPP && f < MTLPixelFormatGBGR422); }
 static int nvn_fmt_bc(uint32_t f) { return f >= 0x41 && f <= 0x50; }   // NVN BC1–7 / BC6H formats (0x41 RGB_DXT1 … 0x50 BC6H unsigned)
-static int bc_block_bytes(MTLPixelFormat f) {   // bytes per 4x4 block of a BC format, 0 for other formats
+static int bc_block_bytes(MTLPixelFormat f) {   // bytes per 4x4 block of a BC format, or of a format BC blocks are transcoded into on a GPU without BC (bctc_kind); 0 for other formats
+    if (g_no_bc) switch (f) {
+        case MTLPixelFormatEAC_R11Unorm: case MTLPixelFormatEAC_R11Snorm: case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8_sRGB: case MTLPixelFormatETC2_RGB8A1:
+        case MTLPixelFormatETC2_RGB8A1_sRGB: return 8;
+        case MTLPixelFormatEAC_RG11Unorm: case MTLPixelFormatEAC_RG11Snorm: case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatEAC_RGBA8_sRGB: case MTLPixelFormatASTC_4x4_LDR:
+        case MTLPixelFormatASTC_4x4_sRGB: case MTLPixelFormatASTC_4x4_HDR: return 16;
+        default: break;
+    }
     if (f < MTLPixelFormatBC1_RGBA || f > MTLPixelFormatBC7_RGBAUnorm_sRGB) return 0;
     return f <= MTLPixelFormatBC1_RGBA_sRGB || f == MTLPixelFormatBC4_RUnorm || f == MTLPixelFormatBC4_RSnorm ? 8 : 16;
 }
@@ -8169,18 +8294,22 @@ static int shrt_block(MTLPixelFormat f, int *side) {   // bytes per block of a t
     *side = 1; return f == MTLPixelFormatDepth16Unorm ? 2 : f == MTLPixelFormatDepth32Float ? 4 : 0;
 }
 static int mtl_fmt_depth(MTLPixelFormat f) { return f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatStencil8; }
-// The shadow's format: the view's, when the base is BC (or a depth format, above) and the view is an uncompressed colour format with one block's bytes per pixel
+// The shadow's format: the view's, when the base is BC (or a depth format, above) and the view is an uncompressed colour format with one block's bytes per pixel. Without BC, a 3D BC1 /
+// BC4 texture's ASTC blocks hold 16 bytes where the game's hold 8 (nvn_bctc_dst_bytes): its 8-byte view is the guest's block
 static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_out) {
     uint32_t pf = 0; uint8_t swz[4]; int bw = 0, bh = 0, side = 0, bb = base ? shrt_block(base.pixelFormat, &side) : 0;
     if (!bb || !v->set_format || !nvn_fmt_to_mtl(v->format, &pf, swz) || !pf || mtl_fmt_block((MTLPixelFormat)pf) || mtl_fmt_depth((MTLPixelFormat)pf)) return 0;
-    if (nvn_fmt_bpb(v->format, &bw, &bh) != bb || bw != 1 || bh != 1) return 0;
+    int vb = nvn_fmt_bpb(v->format, &bw, &bh);
+    if ((vb != bb && !(g_no_bc && base.textureType == MTLTextureType3D && bb == 16 && vb == 8)) || bw != 1 || bh != 1) return 0;
     *pf_out = (MTLPixelFormat)pf; return 1;
 }
 // Drawing into a BC texture: the pass draws into an uncompressed shadow of blocks x blocks in the view's format. The level / layer / depth plane's blocks are copied into it through a buffer before the pass
 // and back, byte for byte, after it (bcrt_flush, from rp_end). The shadow is an attachment of its own: always loaded and stored, and kept out of the store-elision bookkeeping,
 // which keys by the BC texture's serial. Shadows and staging buffers stay resident and are reused per attachment number, format and size, so a pass per depth plane adds no residency churn.
+// On a GPU without BC (kind: bctc_kind) the drawn blocks are the game's BC blocks: transcoded on their way back, and stored into the texture's storage from the shadow's bytes (the host
+// texture holds no BC blocks for gsb_store to take); the shadow starts as the storage's blocks when they are there (bctc_in_storage), else at zero with a red line.
 // From PR #11 (digitalhivehub), where Tears of the Kingdom first drew this way
-typedef struct { id<MTLTexture> base, shadow; id<MTLBuffer> buf; NSUInteger level, slice, z, w, h, bw, bh, bpb; } bcrt_t;
+typedef struct { id<MTLTexture> base, shadow; id<MTLBuffer> buf; NSUInteger level, slice, z, w, h, bw, bh, bpb; int kind; tex_t t; } bcrt_t;
 static bcrt_t g_bcrt[8];
 static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
 static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
@@ -8189,14 +8318,21 @@ static void bcrt_flush(void) {
     for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
         NSUInteger row = e.bw * e.bpb, img = row * e.bh;
         enc_b_copy_texture_buffer(blit(), e.shadow, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(e.bw, e.bh, 1), e.buf, 0, row, img);
-        enc_b_copy_buffer_texture(blit(), e.buf, 0, row, img, MTLSizeMake(e.w, e.h, 1), e.base, e.slice, e.level, MTLOriginMake(0, 0, e.z));
+        id<MTLBuffer> sb = e.buf; size_t so = 0;
+        if (e.kind) {
+            gsb_store_buf(&e.t, (unsigned)e.level, (unsigned)(e.t.d.target == NVN_TEXTURE_TARGET_3D ? e.z : e.slice), 1, &(NVNcopyRegion){0, 0, 0, (int)e.w, (int)e.h, 1}, e.buf.gpuAddress, row, img);
+            size_t drow = e.bw * (size_t)nvn_bctc_dst_bytes(e.kind), dimg = drow * e.bh; id<MTLBuffer> ab; size_t ao = arena_alloc(dimg, &ab);
+            if (bctc_gpu(e.kind, e.buf, 0, row, img, (uint32_t)e.bw, (uint32_t)e.bh, 1, ab, ao, drow, dimg)) { sb = ab; so = ao; row = drow; img = dimg; }
+        }
+        enc_b_copy_buffer_texture(blit(), sb, so, row, img, MTLSizeMake(e.w, e.h, 1), e.base, e.slice, e.level, MTLOriginMake(0, 0, e.z));
     }
 }
-// a holds the BC texture with its level and layer / plane already set; returns 1 when a now holds the shadow
-static int bcrt_attach(MTLRenderPassAttachmentDescriptor *a, id<MTLTexture> base, const view_t *v, int has_v) {
+// a holds the BC texture with its level and layer / plane already set; t: its NVN texture, NULL for a depth texture; returns 1 when a now holds the shadow
+static int bcrt_attach(MTLRenderPassAttachmentDescriptor *a, id<MTLTexture> base, const view_t *v, int has_v, const tex_t *t) {
     MTLPixelFormat spf; int k = g_nbcrt; if (k >= 8 || !has_v || !v || !bcrt_view(base, v, &spf)) return 0;
-    int is3d = base.textureType == MTLTextureType3D, side = 1;
-    NSUInteger bpb = (NSUInteger)shrt_block(base.pixelFormat, &side);
+    int kind = t ? bctc_kind(t) : 0, is3d = base.textureType == MTLTextureType3D, side = 1, vw, vh;
+    NSUInteger bpb = (NSUInteger)(kind ? nvn_fmt_bpb(v->format, &vw, &vh) : shrt_block(base.pixelFormat, &side));
+    if (kind) side = 4;
     NSUInteger lv = a.level, sl = is3d ? 0 : a.slice, z = is3d ? a.depthPlane : 0, w = mip_extent(base.width, lv), h = mip_extent(base.height, lv), bw = (w + side - 1) / side, bh = (h + side - 1) / side;
     NSUInteger row = bw * bpb, img = row * bh;
     if (!g_bcrt_sh[k] || g_bcrt_sh[k].pixelFormat != spf || g_bcrt_sh[k].width != bw || g_bcrt_sh[k].height != bh) {
@@ -8208,9 +8344,20 @@ static int bcrt_attach(MTLRenderPassAttachmentDescriptor *a, id<MTLTexture> base
         res_add(sh); res_add(buf); g_bcrt_sh[k] = sh; g_bcrt_buf[k] = buf;
     }
     id<MTLTexture> sh = g_bcrt_sh[k]; id<MTLBuffer> buf = g_bcrt_buf[k];
-    enc_b_copy_texture_buffer(blit(), base, sl, lv, MTLOriginMake(0, 0, z), MTLSizeMake(w, h, 1), buf, 0, row, img);
-    enc_b_copy_buffer_texture(blit(), buf, 0, row, img, MTLSizeMake(bw, bh, 1), sh, 0, 0, MTLOriginMake(0, 0, 0));
-    g_bcrt[g_nbcrt++] = (bcrt_t){base, sh, buf, lv, sl, z, w, h, bw, bh, bpb};
+    if (kind) {
+        id<MTLBuffer> lb; size_t lp = 0, lr = 0; ssize_t lo = bctc_in_storage(t) ? storage_deswz(t, (unsigned)lv, (unsigned)sl, &lb, &lp, &lr) : -1;
+        if (lo >= 0 && lp == row && lr == bh) enc_b_copy_buffer_texture(blit(), lb, (size_t)lo + z * lp * lr, row, img, MTLSizeMake(bw, bh, 1), sh, 0, 0, MTLOriginMake(0, 0, 0));
+        else {
+            id<MTLBuffer> zb = zero_buf(img); if (!zb) return 0;
+            enc_b_copy_buffer_texture(blit(), zb, 0, row, img, MTLSizeMake(bw, bh, 1), sh, 0, 0, MTLOriginMake(0, 0, 0));
+            RED_ONCE(186, "render target in BC texture ser=%llu (NVN format %#x) stored without BC: its BC blocks are in no storage the host keeps (the GPU wrote it), so its shadow starts at zero (a pass that draws part of it loses the rest)",
+                     (unsigned long long)t->serial, t->d.format);
+        }
+    } else {
+        enc_b_copy_texture_buffer(blit(), base, sl, lv, MTLOriginMake(0, 0, z), MTLSizeMake(w, h, 1), buf, 0, row, img);
+        enc_b_copy_buffer_texture(blit(), buf, 0, row, img, MTLSizeMake(bw, bh, 1), sh, 0, 0, MTLOriginMake(0, 0, 0));
+    }
+    g_bcrt[g_nbcrt++] = (bcrt_t){base, sh, buf, lv, sl, z, w, h, bw, bh, bpb, kind, t ? *t : (tex_t){0}};
     a.texture = sh; a.level = 0; a.slice = 0; a.depthPlane = 0;
     static int once[2]; if (!once[side == 1]++) MLOG("render target in a %s texture: view format %#x drawn into a %lux%lu-block shadow (Metal format %lu) and copied back after the pass (first case pass %llu)",
                                        side == 1 ? "depth" : "compressed", v->format, (unsigned long)bw, (unsigned long)bh, (unsigned long)spf, g_stat_pass + 1);
@@ -8309,9 +8456,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
     a.texture = base;
     if (has_v && v->set_levels) a.level = v->base_level;
     if (has_v && v->set_layers) { if (t->d.target == 2) a.depthPlane = v->min_layer; else a.slice = v->min_layer; }
-    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach(a, base, v, has_v)) { rt_view_fmt(base, v, has_v); a.texture = nil; } return; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
+    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach(a, base, v, has_v, t)) { rt_view_fmt(base, v, has_v); a.texture = nil; } return; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
     if (base && mtl_fmt_depth(base.pixelFormat) && is_color) {   // a depth texture on a colour slot: draw through a colour shadow, else omit (never leave a depth format on colorAttachments[i], #3462)
-        if (!bcrt_attach(a, base, v, has_v)) {
+        if (!bcrt_attach(a, base, v, has_v, NULL)) {
             RED_ONCE(182, "color render target is a depth/stencil texture (Metal format %lu %lux%lu layers %lu, view format change %d -> NVN %#x): not attached; draws to this attachment are lost",
                      (unsigned long)base.pixelFormat, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.arrayLength, has_v ? v->set_format : 0, has_v ? v->format : 0);
             a.texture = nil;
@@ -10411,7 +10558,9 @@ static void treg_pkg_stamp(treg_t *rp, id<MTLTexture> base) {
 static int treg_swizzle(const treg_t *r, MTLPixelFormat base_pf, int in_place, uint8_t sw[4], uint32_t *view_pf) {
     uint8_t fsw[4]; int need_sw = 0; *view_pf = 0;
     sw[0] = MTLTextureSwizzleRed; sw[1] = MTLTextureSwizzleGreen; sw[2] = MTLTextureSwizzleBlue; sw[3] = MTLTextureSwizzleAlpha;
-    if (!(r->has_v && r->v.set_format && nvn_fmt_to_mtl(r->v.format, view_pf, fsw) && *view_pf)) nvn_fmt_to_mtl(r->t.d.format, NULL, fsw);
+    // a 3D texture's BC format without BC takes its 3D transcoding's format and constant channels (nvn_fmt_to_mtl_tex: ASTC 4x4, BC4 as (R, 0, 0, 1), BC5 as (R, G, 0, 1))
+    int is3d = r->t.d.target == NVN_TEXTURE_TARGET_3D;
+    if (!(r->has_v && r->v.set_format && nvn_fmt_to_mtl_tex(r->v.format, is3d, view_pf, fsw) && *view_pf)) nvn_fmt_to_mtl_tex(r->t.d.format, is3d, NULL, fsw);
     if (!in_place) for (int c = 0; c < 4; c++) if (fsw[c] >= MTLTextureSwizzleRed) fsw[c] = (uint8_t)(MTLTextureSwizzleRed + c);
     // Metal cannot cast a depth texture to its single-channel colour equivalent. Use the same depth storage,
     // but present (R, 0, 0, 1) to the NVN swizzle: a float shader reading Metal depth can see depth in G and B too.
@@ -16110,7 +16259,7 @@ static int pool_ds_read(const tex_t *t) {
 // budget has filled, pool_snap.over). Made where the walk leaves the ID out, at most STAND_FRAME a frame, as an area load registers thousands at once (Ocarina of Time's Hyrule
 // Field: 5,152, 82 ms in one frame without the limit); the rest wait in g_stand_todo and update the tables via copy-on-write (pool_stand_scan), as a newly read ID's texture does. In play
 // the game registers about 7 a frame, 6 us each on an M4 Pro, and about 6,000 are held at a time, in 16 MB of heaps. DM_NVN_POOL_STANDIN=0: the dummy, as before
-enum { STAND_LEVEL = 1024, STAND_PICK = 4096, STAND_LAYERS = 8, STAND_HEAP = 4u << 20, STAND_HEAPS = 32, STAND_FRAME = 512 };
+enum { STAND_LEVEL = 1024, STAND_PICK = 4096, STAND_LAYERS = 8, STAND_HEAP = 4u << 20, STAND_HEAPS = 32, STAND_FRAME = 512, STAND_BCTC = 64 << 10 };
 static __strong id<MTLHeap> g_stand_heap[STAND_HEAPS]; static int g_nstand_heap, g_stand_heap_at;
 static uint32_t g_stand_todo[POOL_SEEN_WORDS]; static unsigned g_stand_todo_n, g_stand_frame_n; static uint64_t g_stand_frame = ~0ull;
 static uint64_t g_stand_made, g_stand_picked, g_stand_full, g_stand_ns, g_first_stand, g_first_dummy, g_first_dummy_big, g_first_stale;   // first reads of a texture not made: those that found a stand-in, the dummy (and of 256 KB or more), a stand-in whose levels the game has written since
@@ -16129,7 +16278,8 @@ static id<MTLTexture> stand_alloc(MTLTextureDescriptor *d) {
     return [h newTextureWithDescriptor:d];
 }
 // What a stand-in holds of a texture: its levels from l0 on as they are (n of them, the first of w x h texels), or, when it has no level of STAND_LEVEL bytes or less, its last level
-// cut down to nx x ny blocks, every step-th block of every step-th block row (nvn_deswizzle_pick). 0: none (a format without a block size, more levels than its size holds)
+// cut down to nx x ny blocks, every step-th block of every step-th block row (nvn_deswizzle_pick). 0: none (a format without a block size, more levels than its size holds). A BC
+// texture stored without BC (bctc_kind) is transcoded on the CPU as it is read (stand_fill): at most STAND_LEVEL bytes of picked blocks, and STAND_BCTC bytes a frame (stand_make_)
 typedef struct { unsigned l0, n; uint32_t w, h, step, nx, ny; } stand_shape;
 static int stand_shape_of(const tex_t *t, stand_shape *s) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -16141,8 +16291,9 @@ static int stand_shape_of(const tex_t *t, stand_shape *s) {
     for (; l < levels; l++) { bx = (MAX(W >> l, 1u) + bw - 1) / bw; by = (MAX(H >> l, 1u) + bh - 1) / bh; if ((size_t)bx * by * bpb <= STAND_LEVEL) break; }
     if (l < levels) { s->l0 = l; s->n = levels - l; s->w = MAX(W >> l, 1u); s->h = MAX(H >> l, 1u); return 1; }
     if (bpb > 16 || (bpb & (bpb - 1))) return 0;   // (a block in one 16-byte piece of the storage, nvn_deswizzle_pick)
-    uint32_t step = (uint32_t)sqrt((double)bx * by * bpb / STAND_PICK); if (step < 2) step = 2;
-    while ((size_t)MAX(bx / step, 1u) * MAX(by / step, 1u) * bpb > STAND_PICK) step++;
+    size_t pick = bctc_kind(t) ? STAND_LEVEL : STAND_PICK;
+    uint32_t step = (uint32_t)sqrt((double)bx * by * bpb / pick); if (step < 2) step = 2;
+    while ((size_t)MAX(bx / step, 1u) * MAX(by / step, 1u) * bpb > pick) step++;
     s->l0 = levels - 1; s->n = 1; s->step = step; s->nx = MAX(bx / step, 1u); s->ny = MAX(by / step, 1u); s->w = s->nx * bw; s->h = s->ny * bh;
     return 1;
 }
@@ -16168,9 +16319,11 @@ static int stand_span(const tex_t *t, unsigned y, unsigned l0, uint64_t *lo, uin
     *lo = (uint64_t)y * t->L.layer_size + nvn_tex_level_offset(&t->d, l0); *hi = MIN((uint64_t)(y + 1) * t->L.layer_size, t->L.size);
     return *hi > *lo && *hi - *lo <= STAND_SPARSE_GATHER;
 }
-// The stand-in's bytes, read from the texture's storage: into the stand-in, and their hash when asked for (pool_first_read). 0 when the storage cannot be read so
+// The stand-in's bytes, read from the texture's storage: into the stand-in (a BC texture stored without BC transcoded, counted in g_stand_bctc), and their hash when asked for
+// (pool_first_read), of the storage's bytes. 0 when the storage cannot be read so
+static uint64_t g_stand_bctc;
 static int stand_fill(const tex_t *t, const stand_shape *s, unsigned s0, unsigned ns, id<MTLTexture> into, uint64_t *sum) {
-    static uint8_t buf[STAND_PICK], *gat; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); uint64_t h = 1469598103934665603ull;
+    static uint8_t buf[STAND_PICK], *gat; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh), bk = into ? bctc_kind(t) : 0; uint64_t h = 1469598103934665603ull;
     int sp = t->pool && nvn_sparse_pool(t->pool);
     for (unsigned y = 0; y < ns; y++) {
         const uint8_t *src = t->mem; uint64_t at = 0, lo, hi;
@@ -16186,8 +16339,9 @@ static int stand_fill(const tex_t *t, const stand_shape *s, unsigned s0, unsigne
             // a gathered layer starts at byte at of the storage: nvn_deswizzle_pick adds the level's whole-storage offset, so it is handed the storage's would-be start
             if (s->step ? nvn_deswizzle_pick(&t->d, s->l0, s0 + y, (const void *)((uintptr_t)src - at), s->step, buf, s->nx, s->ny)
                         : sp ? nvn_deswizzle_from(&t->d, s->l0 + k, s0 + y, src, at, buf, pitch) : nvn_deswizzle(&t->d, s->l0 + k, s0 + y, src, buf, pitch)) return 0;
-            if (into) [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
             if (sum) for (size_t i = 0; i < pitch * rows; i++) h = (h ^ buf[i]) * 1099511628211ull;
+            if (bk) { nvn_bctc_cpu(bk, buf, pitch, pitch * rows, buf, pitch, pitch * rows, (uint32_t)(pitch / (size_t)bpb), (uint32_t)rows, 1); g_stand_bctc += pitch * rows; }   // 2D: equal block sizes
+            if (into) [into replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:k slice:y withBytes:buf bytesPerRow:pitch bytesPerImage:pitch * rows];
         }
     }
     if (sum) *sum = h;
@@ -16224,13 +16378,14 @@ static int stand_make_(int id_) {
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
     if (need_sw) d.swizzle = MTLTextureSwizzleChannelsMake(sw[0], sw[1], sw[2], sw[3]);
     id<MTLTexture> mt = stand_alloc(d);
-    uint64_t um0 = g_stand_sparse_unmapped;
+    uint64_t um0 = g_stand_sparse_unmapped, bc0 = g_stand_bctc;
     if (!mt || !stand_fill(t, &sh, s0, ns, mt, pool_first_log() ? &r->stand_sum : NULL)) {   // the texture cut from the heap goes with mt
         if (g_stand_sparse_unmapped != um0) r->stand_no = STAND_WAIT;   // a page unmapped since the check above: that unmapping is a mapping note, and so is the one that maps it again
         return 0;
     }
     r->stand = (void *)CFBridgingRetain(mt); r->stand_rid = mt.gpuResourceID._impl; r->stand_tt1 = (uint8_t)tt + 1;
     g_stand_made++; g_stand_live++; g_stand_picked += sh.step != 0; g_stand_sparse += sp;
+    g_stand_frame_n += (unsigned)((g_stand_bctc - bc0) * STAND_FRAME / STAND_BCTC);   // the CPU transcoding's share of the frame's stand-ins (1 KB of BC7 takes about 0.3 ms of a core)
     return 1;
 }
 // What a table of type dtt holds for an ID the walk leaves out: its stand-in's resource ID, or 0 (the dummy). Caller holds g_rmu
@@ -23122,6 +23277,25 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "texture→buffer copy destination is in no memory pool"); return; }
     sbw_note(c->src, img * nz, SBW_GPU);
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
+    // A texture stored without BC (bctc_kind) holds ETC2 / EAC / ASTC blocks, never the game's: its BC blocks are taken from its storage (bctc_in_storage), deswizzled on the GPU in
+    // the copy's place in the command order, and moved into the destination's rows by the transcoder's block copy. Storage that does not hold them gives zeros and a red line
+    int bk = bctc_kind(c->tex);
+    if (bk) {
+        uint32_t nbx = (uint32_t)((c->r.width + bw - 1) / bw); size_t x0 = (size_t)(c->r.xoffset / bw) * bpb, y0 = (size_t)(c->r.yoffset / bh);
+        int ok = bctc_in_storage(c->tex) && c->r.xoffset >= 0 && c->r.yoffset >= 0 && c->r.zoffset >= 0;
+        for (int z = 0; ok && z < (is3d ? 1 : nz); z++) {
+            id<MTLBuffer> lb; size_t lp, lr; ssize_t lo = storage_deswz(c->tex, level, is3d ? 0 : layer0 + (unsigned)c->r.zoffset + z, &lb, &lp, &lr);
+            ok = lo >= 0 && x0 + (size_t)nbx * bpb <= lp && y0 + rows <= lr
+                 && bctc_gpu(nvn_bctc_copy_kind(bpb), lb, (size_t)lo + (is3d ? (size_t)c->r.zoffset * lp * lr : 0) + y0 * lp + x0, lp, lp * lr, nbx, (uint32_t)rows, is3d ? (uint32_t)nz : 1,
+                             (__bridge id<MTLBuffer>)mb, mo + z * img, row, img);
+        }
+        if (!ok) {
+            RED_ONCE(187, "texture-to-buffer copy of ser=%llu (NVN format %#x, %ux%u) stored without BC: its BC blocks are in no storage the host keeps (the GPU wrote it); the copy gets zeros, not the ETC2 / EAC / ASTC blocks the host holds",
+                     (unsigned long long)c->tex->serial, c->tex->d.format, c->tex->d.width, c->tex->d.height);
+            mtl_sub_fill(c->src, img * nz, 0);
+        }
+        return;
+    }
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
     size_t align = copy_buf_align(t, bpb);
     int bad_off = align > 1 && (mo % align != 0);
@@ -23220,6 +23394,15 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         return;
     }
     if (!mr && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    // A texture stored without BC (bctc_kind): its host texture holds ETC2 / EAC / ASTC blocks, never the game's, so the read takes its storage once the GPU's stores there are done
+    // (bctc_in_storage), or zeros with a red line where the GPU wrote it and the storage does not hold that
+    if (!mr && bctc_kind(t)) {
+        mtl_finish_gpu_at(WS_READTEX);
+        if (bctc_in_storage(t)) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+        RED_ONCE(188, "ReadTexels of ser=%llu (NVN format %#x, %ux%u) stored without BC: its BC blocks are in no storage the host keeps (the GPU wrote it); the read gets zeros, not the ETC2 / EAC / ASTC blocks the host holds",
+                 (unsigned long long)t->serial, t->d.format, t->d.width, t->d.height);
+        memset(dst, 0, img * nz); return;
+    }
     // A guest thread can live indefinitely without draining its outer pool: release readback temporaries here, after the GPU and CPU copies finish.
     // Finding: docs/reference/memory.md, GPU readback without an autorelease pool.
     @autoreleasepool {
@@ -23336,6 +23519,12 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
         if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
         else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
+    }
+    // BC blocks into a texture stored without BC (bctc_kind): transcoded on the GPU into the frame arena, which the blit copies from (the storage keeps the guest's blocks, gsrc)
+    int bk = bctc_kind(c->tex);
+    if (bk) {
+        uint32_t nbx = (uint32_t)((c->r.width + bw - 1) / bw); size_t drow = (size_t)nbx * nvn_bctc_dst_bytes(bk), dimg = drow * rows; id<MTLBuffer> ab; size_t ao = arena_alloc(dimg * nz, &ab);
+        if (bctc_gpu(bk, sb, mo, row, img, nbx, (uint32_t)rows, (uint32_t)nz, ab, ao, drow, dimg)) { sb = ab; mo = ao; row = drow; img = dimg; }
     }
     int fam_full = !c->r.xoffset && !c->r.yoffset && (NSUInteger)c->r.width == MAX(t.width >> level, 1ul) && (NSUInteger)c->r.height == MAX(t.height >> level, 1ul);
     fam_prepare_write(t, fam_full);
@@ -23647,10 +23836,18 @@ static int bcp_geom(id<MTLTexture> from, unsigned fl, NSUInteger fx, NSUInteger 
 }
 // The copy in the replay's own command order: in the copy encoder behind its barrier (blit), through a private staging buffer every copy reuses (blit orders each after the one before),
 // with the forms without options: deferred encoding (DM_NVN_ENC_THREAD, on by default on iOS) records only those (nvn_rec.h RO_C_COPY_TB / RO_C_COPY_BT); with options it stopped the
-// host. 0 when the two cannot be copied (bcp_geom, no staging buffer), else 1, also when the region lies outside a level
-static int bcp_blocks(id<MTLTexture> from, unsigned fl, unsigned fz, NSUInteger fx, NSUInteger fy, NSUInteger nx, NSUInteger ny, id<MTLTexture> to, unsigned tl, unsigned tz, NSUInteger tx, NSUInteger ty) {
+// host. 0 when the two cannot be copied (bcp_geom, no staging buffer), else 1, also when the region lies outside a level. ft / tt: the NVN textures of from and to, NULL for one
+// that is no side of a pair.
+// A BC side stored without BC (bctc_kind; a pair's BC side is 2D, so its blocks keep their size) holds ETC2 / EAC / ASTC blocks, never the pair's bytes, which are the BC blocks of
+// the storage both sides share. Copied into it, the blocks are stored there from the staging (gsb_store_buf: the BC side's own store, gsb_store, cannot take them from its texture) and
+// transcoded in the staging on their way; copied out of it, they are taken from the storage (bcp_from_storage)
+static int bcp_from_storage(const tex_t *bc, const tex_t *u, id<MTLTexture> um, unsigned level, MTLOrigin o, MTLSize s);
+static int bcp_blocks(const tex_t *ft, id<MTLTexture> from, unsigned fl, unsigned fz, NSUInteger fx, NSUInteger fy, NSUInteger nx, NSUInteger ny,
+                      const tex_t *tt, id<MTLTexture> to, unsigned tl, unsigned tz, NSUInteger tx, NSUInteger ty) {
     bcp_geo g; if (!bcp_geom(from, fl, fx, fy, nx, ny, to, tl, tx, ty, &g)) return 0;
     if (!g.img) return 1;
+    int fk = ft ? bctc_kind(ft) : 0, tk = tt ? bctc_kind(tt) : 0;
+    if (fk) return tt && fl == tl && !fz && !tz && g.fo.x == 4 * g.too.x && g.fo.y == 4 * g.too.y && bcp_from_storage(ft, tt, to, tl, g.too, g.ts);
     static id<MTLBuffer> st;   // kept resident from copy to copy, replaced (deferred) by a larger one
     if (!st || st.length < g.img) {
         if (st) defer_obj_release(st);
@@ -23659,22 +23856,51 @@ static int bcp_blocks(id<MTLTexture> from, unsigned fl, unsigned fz, NSUInteger 
         res_add(st);
     }
     enc_b_copy_texture_buffer(blit(), from, fz, fl, g.fo, g.fs, st, 0, g.row, g.img);
+    if (tk) {
+        gsb_store_buf(tt, tl, tz, 1, &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, 1}, st.gpuAddress, g.row, g.img);
+        if (!bctc_gpu(tk, st, 0, g.row, g.img, (uint32_t)(g.row / (size_t)nvn_bctc_src_bytes(tk)), (uint32_t)(g.img / g.row), 1, st, 0, g.row, g.img)) return 0;
+    }
     enc_b_copy_buffer_texture(blit(), st, 0, g.row, g.img, g.ts, to, tz, tl, g.too);
     return 1;
 }
 // The backing textures are 2D or 2D arrays, including all six faces of a cubemap.
 static NSUInteger bcp_slices(id<MTLTexture> a, id<MTLTexture> b) { return MIN(a.arrayLength, b.arrayLength); }
+// The region o, s of level `level` of uncompressed side u (host texture um) from the storage it shares with BC side bc stored without BC, deswizzled in the replay's order: what
+// the storage holds there is the pair's bytes while bc's BC blocks are in it (bctc_in_storage). 0 with a red line when they are not
+static int bcp_from_storage(const tex_t *bc, const tex_t *u, id<MTLTexture> um, unsigned level, MTLOrigin o, MTLSize s) {
+    id<MTLBuffer> lb; size_t lp = 0, lr = 0; int bw, bh, bpb = nvn_fmt_bpb(u->d.format, &bw, &bh);
+    ssize_t lo = bctc_in_storage(bc) ? storage_deswz(u, level, 0, &lb, &lp, &lr) : -1;
+    if (lo < 0 || bw != 1 || bh != 1 || (o.x + s.width) * (size_t)bpb > lp || o.y + s.height > lr) {
+        RED_ONCE(185, "compressed alias: ser=%llu (%ux%u NVN format %#x) stored without BC has its BC blocks in no storage the host keeps (the GPU wrote it): ser=%llu (format %#x) does not take them",
+                 (unsigned long long)bc->serial, bc->d.width, bc->d.height, bc->d.format, (unsigned long long)u->serial, u->d.format);
+        return 0;
+    }
+    enc_b_copy_buffer_texture(blit(), lb, (size_t)lo + o.y * lp + o.x * (size_t)bpb, lp, lp * s.height, s, um, 0, level, o);
+    return 1;
+}
 // Every shared subresource of `from` into `to` in the upload batch, which the GPU runs before the replay's segment that follows (as a texture's fill from its storage, tex_init_fill):
-// a side made where no copy may be encoded in the replay's order (a texture binding resolved inside a render pass), and a side the CPU's bytes were uploaded into. Submit thread only
-static int bcp_up_blocks(id<MTLTexture> from, id<MTLTexture> to) {
+// a side made where no copy may be encoded in the replay's order (a texture binding resolved inside a render pass), and a side the CPU's bytes were uploaded into. Submit thread only.
+// ft / tt as bcp_blocks: from a BC side stored without BC, the other side is uploaded from the storage both share (every level), as a texture's fill from its storage is
+static int bcp_up_blocks(const tex_t *ft, id<MTLTexture> from, const tex_t *tt, id<MTLTexture> to) {
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return 0;   // the upload batch belongs to the submit thread
+    int fk = ft ? bctc_kind(ft) : 0, tk = tt ? bctc_kind(tt) : 0;
+    if (fk) {
+        if (!tt || !bctc_in_storage(ft)) {
+            RED_ONCE(185, "compressed alias: ser=%llu (%ux%u NVN format %#x) stored without BC has its BC blocks in no storage the host keeps (the GPU wrote it): its other side does not take them",
+                     (unsigned long long)ft->serial, ft->d.width, ft->d.height, ft->d.format);
+            return 0;
+        }
+        if (pkg_upload(tt, NULL, to, 0, nil, NULL, 0, NULL) != to) return 0;
+        g_bcp_ups++;
+        return 1;
+    }
     NSUInteger levels = MIN(from.mipmapLevelCount, to.mipmapLevelCount), slices = bcp_slices(from, to);
     for (unsigned l = 0; l < levels; l++) {
         bcp_geo g; if (!bcp_geom(from, l, 0, 0, BCP_WHOLE, BCP_WHOLE, to, l, 0, 0, &g) || !g.img) return 0;
         for (unsigned s = 0; s < slices; s++) {
             up_begin(); size_t off = 0; id<MTLBuffer> sb = up_alloc(g.img, &off); up_begin();
             up_t2b_add(from, s, l, g.fo, g.fs, sb, off, g.row, g.img);
-            up_blit_add_at(sb, off, g.row, g.img, g.ts, to, s, l, g.too); g_up_blits[g_nup_blits - 1].bar = 1;
+            up_blit_add_bc(tk, sb, off, g.row, g.img, g.ts, to, s, l, g.too); g_up_blits[g_nup_blits - 1].bar = 1;   // the BC blocks transcoded behind the barrier (up_flush)
             [g_up_texs addObject:to];
         }
     }
@@ -23690,7 +23916,7 @@ static int bcp_before(const tex_t *t, id<MTLTexture> mt, tex_t *o) {
     if (om && om != m && !bcp_synced(m, om)) {
         NSUInteger levels = MIN(m.mipmapLevelCount, om.mipmapLevelCount), slices = bcp_slices(m, om);
         for (unsigned l = 0; l < levels; l++) for (unsigned s = 0; s < slices; s++)
-            if (!bcp_blocks(om, l, s, 0, 0, BCP_WHOLE, BCP_WHOLE, m, l, s, 0, 0)) return 1;
+            if (!bcp_blocks(o, om, l, s, 0, 0, BCP_WHOLE, BCP_WHOLE, t, m, l, s, 0, 0)) return 1;
         bcp_mark(m, om);
         if (!g_bcp_fills++) MLOG("compressed alias: ser=%llu (%ux%u format %#x) filled from ser=%llu (%ux%u format %#x) before its first write", (unsigned long long)t->serial, t->d.width, t->d.height,
                                  t->d.format, (unsigned long long)o->serial, o->d.width, o->d.height, o->d.format);
@@ -23717,11 +23943,12 @@ static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, unsign
     bcp_geo g;
     if (first >= end || !bcp_geom(m, level, bx, by, nx, ny, om, level, bx, by, &g) || !g.img) return;
     for (unsigned s = first; s < end; s++)
-        if (!bcp_blocks(m, level, s, bx, by, nx, ny, om, level, s, bx, by)) return;
+        if (!bcp_blocks(t, m, level, s, bx, by, nx, ny, &o, om, level, s, bx, by)) return;
     if (!r && m.mipmapLevelCount == 1 && om.mipmapLevelCount == 1) bcp_mark(m, om);
     // Into storage the CPU can read, as every GPU write the host stores there (gsb_store): a write through the other side that is not stored itself (an image store) reaches the
-    // storage this way, and a compressed side taken from its storage, re-uploaded when the CPU writes nearby, keeps it (gsb_held, mtl_tex_cpu_rewritten)
-    gsb_store(&o, om, level, first, (unsigned)(end - first), &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, (int)(end - first)});
+    // storage this way, and a compressed side taken from its storage, re-uploaded when the CPU writes nearby, keeps it (gsb_held, mtl_tex_cpu_rewritten). A BC side stored without
+    // BC was stored by bcp_blocks
+    if (!bctc_kind(&o)) gsb_store(&o, om, level, first, (unsigned)(end - first), &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, (int)(end - first)});
     if (!g_bcp_copies++) MLOG("compressed alias: a GPU write of ser=%llu (%ux%u format %#x) goes into ser=%llu (%ux%u format %#x), level %u%s", (unsigned long long)t->serial, t->d.width, t->d.height,
                               t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format, level, r ? "" : ", whole");
     PD("t compressed alias: ser=%llu → ser=%llu level %u blocks %lu,%lu size %lux%lu", (unsigned long long)t->serial, (unsigned long long)o.serial, level, (unsigned long)bx, (unsigned long)by,
@@ -23735,7 +23962,7 @@ static void bcp_after(const tex_t *t, unsigned level, unsigned first, const NVNc
 static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt) {
     tex_t o; if (!mt || !bcp_find(t, &o)) return 0;
     id<MTLTexture> om = bcp_have(&o), m = mt; while (m.parentTexture) m = m.parentTexture;
-    if (!om || om == m || !bcp_up_blocks(om, m)) return 0;
+    if (!om || om == m || !bcp_up_blocks(&o, om, t, m)) return 0;
     static int nl; if (nl++ < 4) MLOG("compressed alias: ser=%llu (%ux%u format %#x) made after ser=%llu (%ux%u format %#x): filled from it in the upload batch", (unsigned long long)t->serial,
                                     t->d.width, t->d.height, t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format);
     return 1;
@@ -23746,7 +23973,7 @@ static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt) {
 static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
     tex_t o; if (!mt || !bcp_find(t, &o)) return;
     id<MTLTexture> om = bcp_have(&o), m = mt; while (m.parentTexture) m = m.parentTexture;
-    if (!om || om == m || !bcp_up_blocks(m, om)) return;
+    if (!om || om == m || !bcp_up_blocks(t, m, &o, om)) return;
     static int nl; if (nl++ < 4) MLOG("compressed alias: the CPU's bytes uploaded into ser=%llu (%ux%u format %#x) go into ser=%llu (%ux%u format %#x) in the upload batch", (unsigned long long)t->serial,
                                     t->d.width, t->d.height, t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format);
 }
@@ -23778,8 +24005,8 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;
     bcp_geo g;
     if (!bc || !bcp_geom(s, sl, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, bc, dl, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset, &g)
-        || !bcp_blocks(s, sl, sz0, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, bc, dl, 0, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset)) return 0;
-    if (g.img) gsb_store(&o, bc, dl, 0, 1, &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, 1});   // into storage the CPU can read, as copy_t2t stores its destination
+        || !bcp_blocks(c->src, s, sl, sz0, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, &o, bc, dl, 0, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset)) return 0;
+    if (g.img && !bctc_kind(&o)) gsb_store(&o, bc, dl, 0, 1, &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, 1});   // into storage the CPU can read, as copy_t2t stores its destination (one stored without BC: bcp_blocks)
     if (!g_bc_alias_n++) MLOG("texture copy into a texture aliasing a compressed one: %dx%d texels of Metal format %lu (serial %llu) go into blocks %d,%d of compressed serial %llu (format %lu, level %u)",
                               c->sr.width, c->sr.height, (unsigned long)s.pixelFormat, (unsigned long long)dt->serial, c->dr.xoffset, c->dr.yoffset, (unsigned long long)o.serial, (unsigned long)bc.pixelFormat, dl);
     PD("t compressed alias: dst=%llu → ser=%llu at blocks %d,%d size %dx%d", dt->serial, o.serial, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height);
@@ -24057,7 +24284,7 @@ static void ua_sync_tex(const tex_t *r, id<MTLTexture> rm0, const ua_entry *w0, 
     } else {
         id<MTLTexture> wm = bcp_have(&w.t);
         if (!wm || wm == rm || !fam_is_valid(wm)) return;
-        if (!bcp_blocks(wm, 0, 0, 0, 0, BCP_WHOLE, BCP_WHOLE, rm, 0, 0, 0, 0)) return;
+        if (!bcp_blocks(&w.t, wm, 0, 0, 0, 0, BCP_WHOLE, BCP_WHOLE, r, rm, 0, 0, 0, 0)) return;
     }
     ua_stamp_set(rm, w.mem, w.gen);
     fam_mark_valid(rm);
