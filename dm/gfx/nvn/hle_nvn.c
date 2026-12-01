@@ -2868,9 +2868,12 @@ static void power_line(uint64_t frame) {
                 into / nf, into ? (double)(ps[7] - pps[7]) / (double)into : 0.0, whole / nf, (ps[8] - pps[8]) / nf, (ps[9] - pps[9]) / nf, (ps[10] - pps[10]) / nf, (ps[11] - pps[11]) / 1e3 / nf, ps[12] / 1048576.0, ps[13] / 1048576.0); }
         memcpy(pps, ps, sizeof pps);
         void mtl_gsb_stats(uint64_t *, uint64_t *); static uint64_t pgn, pgb; uint64_t gn, gb; mtl_gsb_stats(&gn, &gb);   // GPU textures' writes stored into their storage (nvn_mtl.m gsb_store)
-        if (gn != pgn) LOG("[nvn] GPU texture storage up to frame %llu: %llu regions, %.1f MB written into their storage on the GPU (%.2f regions, %.2f MB per frame)",
-            frame, (unsigned long long)(gn - pgn), (gb - pgb) / 1048576.0, (gn - pgn) / nf, (gb - pgb) / 1048576.0 / nf);
-        pgn = gn; pgb = gb;
+        void mtl_gsbq_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *); static uint64_t pqq, pqb, pqe, pqn; uint64_t qq, qb, qe, qn; mtl_gsbq_stats(&qq, &qb, &qe, &qn);   // of them deferred to batches (nvn_mtl.m gsbq_add)
+        if (gn != pgn) LOG("[nvn] GPU texture storage up to frame %llu: %llu regions, %.1f MB written into their storage on the GPU (%.2f regions, %.2f MB per frame); "
+                           "%llu stores of passes queued, landed in %llu batches (%.2f per frame; %llu of them early, for a draw, copy or store over their bytes), %llu stored at once",
+            frame, (unsigned long long)(gn - pgn), (gb - pgb) / 1048576.0, (gn - pgn) / nf, (gb - pgb) / 1048576.0 / nf,
+            (unsigned long long)(qq - pqq), (unsigned long long)(qb - pqb), (qb - pqb) / nf, (unsigned long long)(qe - pqe), (unsigned long long)(qn - pqn));
+        pgn = gn; pgb = gb; pqq = qq; pqb = qb; pqe = qe; pqn = qn;
         char tc[400]; dm_thread_cpu(tc, sizeof tc, s);
         LOG("[nvn] threads up to frame %llu: CPU %s", frame, tc); }
     else { char yt[192], rs[400], tc[400]; dm_yield_top(yt, sizeof yt); mtl_res_stats(rs, sizeof rs); dm_thread_cpu(tc, sizeof tc, 1); }   // the first call only takes the baselines

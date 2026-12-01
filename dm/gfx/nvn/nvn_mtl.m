@@ -2606,6 +2606,8 @@ static int g_blit_ct;   // the open copy encoder has the compute argument table 
 static id<MTL4ComputeCommandEncoder> blit_open(void) { if (g_tf_enc) tf_pass_end(); if (!g_blit) { g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
 static void ubd_flush(void); static int g_nubd;   // the inline updates deferred (see mtl_sub_update)
 static int g_ubd_landing;
+static int g_ngsbq; static void gsbq_land_at(int close, const char *fn, int line); static void gsbq_mem_guard(uint64_t lo, uint64_t hi);   // stores into GPU textures' storage waiting to land in a batch (gsbq_add)
+#define gsbq_land(close) gsbq_land_at(close, __func__, __LINE__)   // the pass dump's M line names the caller
 static id<MTL4ComputeCommandEncoder> blit_raw(void) {
     blit_note(); if (enc_open()) g_blit_splits++; rp_end(); id<MTL4ComputeCommandEncoder> e = blit_open();
     if (g_nubd && !g_ubd_landing) { g_ubd_landing = 1; ubd_flush(); g_ubd_landing = 0; }   // deferred inline updates come before this copy or dispatch in command order
@@ -2814,6 +2816,7 @@ static void draw_copy_flush(void) {
 }
 static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     if (!n) return;
+    gsbq_mem_guard(src, src + n); gsbq_mem_guard(dst, dst + n);
     rc_copy(src,dst,n);
     pend_add(dst, n, 2); g_mdx_epoch++;
     int forward = replay && enc_open() && draw_copy_defer(src, dst, n);
@@ -3202,6 +3205,7 @@ void mtl_ubp_stats(uint64_t *made, uint64_t *reused, uint64_t *refused) { *made 
 void mtl_ubp_why(uint64_t w[6]) { memcpy(w, g_ubp_why, sizeof g_ubp_why); }
 void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
     if (!n) return;
+    gsbq_mem_guard(dst, dst + n);
     rc_write(dst,n,data,0);
     post_shadow_wb(dst, n);
     int pi = pend_add(dst, n, 1);
@@ -3231,6 +3235,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
 // In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from a 64 KiB pattern buffer
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!n) return;
+    gsbq_mem_guard(dst, dst + n);
     rc_write(dst,n,&value,4);
     post_shadow_wb(dst, n);
     pend_add(dst, n, 3); g_mdx_epoch++;
@@ -3676,6 +3681,7 @@ static void treg_res_check(void);
 // it counts, a segment's state list) seals before it: cb_commit seals again and finds nothing left to do
 static void b2b_flush(void);
 static void cb_seal(void) {
+    if (g_ngsbq) gsbq_land(1);   // queued stores into GPU textures' storage stay in this command buffer, before any fence after it (gsbq_add)
     if (g_tf_enc) tf_pass_end();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (g_b2b_n) b2b_flush();
@@ -8156,69 +8162,89 @@ static int gsb_geom(const tex_t *t, unsigned level, unsigned slice, unsigned n, 
     return 0;
 }
 static void gsb_missed(const tex_t *t, unsigned level, const char *why);
-// The swizzle into the storage: src the GPU address of the linear region's first image at column xb0 & ~15 (rows pitch apart, images img apart)
-static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img) {
+// How gsb_store_ / gsb_swz_ run: the whole store now; or split for a store deferred to a batch (gsbq_add): its bookkeeping where the GPU wrote (GSB_NOTE: what the CPU side must know
+// from that point on, as the store would have told it), its GPU work where the batch lands (GSB_ENC). The checks run in both halves and give the same answer: they read only the
+// texture's description, copied when it was queued, and the host texture, held until it lands
+enum { GSB_NOW, GSB_NOTE, GSB_ENC };
+// The swizzle into the storage: src the GPU address of the linear region's first image at column xb0 & ~15 (rows pitch apart, images img apart). 1: stored (GSB_NOTE: would be)
+static int gsb_swz_(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img, int mode) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (failed) return;
+    if (failed) return 0;
     if (!ps) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("deswz", &e); id<MTLFunction> fn = [lib newFunctionWithName:@"swz"];
         ps = fn ? dev_cps(fn, &e) : nil;
-        if (!ps) { failed = 1; MLOG("[RED] cannot create the GPU swizzle into texture storage: %s (what the GPU writes into textures stays out of their storage)", e.localizedDescription.UTF8String); return; }
+        if (!ps) { failed = 1; MLOG("[RED] cannot create the GPU swizzle into texture storage: %s (what the GPU writes into textures stays out of their storage)", e.localizedDescription.UTF8String); return 0; }
     }
     void *pb; uint64_t po, pg, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
     int sparse = t->pool && nvn_sparse_pool(t->pool);
     if (sparse) {   // the physical memory mapped behind the pages the store reaches, a table of their GPU addresses in the arena (sp_pages_gpu): the images' spans of the level
+        if (mode != GSB_NOW) return 0;   // the table is taken where the store is encoded: gsbq_add stores sparse textures at once
         unsigned level = g->level;
         uint64_t span = (level + 1 < (t->d.levels ? t->d.levels : 1u) ? nvn_tex_level_offset(&t->d, level + 1) : t->L.layer_size) - nvn_tex_level_offset(&t->d, level);
         lo = g->base; hi = MIN(g->base + (g->d3 ? 0 : (uint64_t)(n - 1) * g->layer_stride) + span, t->L.size);
-        if ((va & 15) || hi <= lo) { gsb_missed(t, level, "a sparse texture's storage the store cannot address"); return; }
+        if ((va & 15) || hi <= lo) { gsb_missed(t, level, "a sparse texture's storage the store cannot address"); return 0; }
         uint64_t np = sp_pages_n(va + lo, hi - lo); id<MTLBuffer> tb; size_t to = arena_alloc((size_t)np * 8, &tb);
-        if (!sp_pages_gpu(t->pool, va + lo, hi - lo, (uint64_t *)((uint8_t *)tb.contents + to), 1)) return;
+        if (!sp_pages_gpu(t->pool, va + lo, hi - lo, (uint64_t *)((uint8_t *)tb.contents + to), 1)) return 0;
         pt = tb.gpuAddress + to; pg = pt;
-    } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return;
-    id<MTLBuffer> qb; size_t qo = arena_alloc(160, &qb);
+    } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return 0;
     __unsafe_unretained id o = tex_get(t->serial); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? o : nil;
-    uint64_t e0n, e1s, e1n; id<MTLBuffer> eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
-    struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
-    _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
-    *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
-    g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU);
-    id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
-    enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
-    uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
-    enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
-    gsb_hold(t->mem, t->L.size);
-    if (pk) pk->stored++;
-    g_gsb_bytes += (uint64_t)(g->xb1 - g->xb0) * g->rows * n;
-    if (g_gsb_stores++ < 4) MLOG("texture in storage the CPU can read ser=%llu %ux%ux%u format %#x: what the GPU wrote is written into its storage on the GPU (bytes %u-%u of %u rows from %u, %u images)",
-                                 (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, g->xb0, g->xb1, g->rows, g->by0, n);
+    id<MTLBuffer> qb = nil, eb = nil; size_t qo = 0;
+    if (mode != GSB_NOTE) {
+        qo = arena_alloc(160, &qb);
+        uint64_t e0n, e1s, e1n; eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
+        struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
+        _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
+        *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
+    }
+    if (mode != GSB_ENC) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
+    if (mode != GSB_NOTE) {
+        id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
+        enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
+        uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
+        enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
+    }
+    if (mode != GSB_ENC) {
+        gsb_hold(t->mem, t->L.size);
+        if (pk) pk->stored++;
+        g_gsb_bytes += (uint64_t)(g->xb1 - g->xb0) * g->rows * n;
+        if (g_gsb_stores++ < 4) MLOG("texture in storage the CPU can read ser=%llu %ux%ux%u format %#x: what the GPU wrote is written into its storage on the GPU (bytes %u-%u of %u rows from %u, %u images)",
+                                     (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, g->xb0, g->xb1, g->rows, g->by0, n);
+    }
+    return 1;
 }
+static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img) { gsb_swz_(t, g, n, src, pitch, img, GSB_NOW); }
+static void gsbq_order(const tex_t *t);
 static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a write the storage of a texture uploaded from it does not get: its next upload drops it
     static int n; if (tex_storage_dst(t) && n++ < 8) MLOG("[RED] GPU write into ser=%llu %ux%ux%u format %#x target %d level %u not written into its storage (%s): the next upload from there drops it",
                                                          (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, level, why);
 }
-// After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host texture mt
-static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) {
-    if (!n || !mt || !gsb_target(t)) return;
-    if (bctc_kind(t)) { gsb_missed(t, level, "a texture stored without BC holds transcoded blocks, not the game's BC"); return; }
-    if (!gsb_host_ok(t, mt) || level >= mt.mipmapLevelCount) { gsb_missed(t, level, "the host texture does not hold its bytes"); return; }
-    gsb_geo g; if (gsb_geom(t, level, slice, n, r, &g) || (16 % g.bpb)) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
-    if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return;
+// After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host
+// texture mt. 1: stored (GSB_NOTE: would be; GSB_ENC: the store whose bookkeeping GSB_NOTE did, which gsb_target is not asked again: the CPU may have written the texture since)
+static int gsb_store_(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r, int mode) {
+    if (!n || !mt || (mode != GSB_ENC && !gsb_target(t))) return 0;
+    if (mode == GSB_NOW) gsbq_order(t);
+    if (bctc_kind(t)) { gsb_missed(t, level, "a texture stored without BC holds transcoded blocks, not the game's BC"); return 0; }
+    if (!gsb_host_ok(t, mt) || level >= mt.mipmapLevelCount) { gsb_missed(t, level, "the host texture does not hold its bytes"); return 0; }
+    gsb_geo g; if (gsb_geom(t, level, slice, n, r, &g) || (16 % g.bpb)) { gsb_missed(t, level, "a region or layout the store does not take"); return 0; }
+    if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return 0;
     uint32_t pad = g.xb0 & 15u;
     size_t pitch = ((size_t)(g.xb1 - (g.xb0 & ~15u)) + 15) & ~(size_t)15, img = pitch * g.rows;
+    if (mode == GSB_NOTE) return gsb_swz_(t, &g, n, 0, pitch, img, GSB_NOTE);
     id<MTLBuffer> ab; size_t ao = arena_alloc(img * n, &ab);
     id<MTL4ComputeCommandEncoder> e = blit();
     for (unsigned z = 0; z < n; z++)
         enc_b_copy_texture_buffer(e, mt, g.d3 ? 0 : slice + z, level, MTLOriginMake((NSUInteger)g.tx, (NSUInteger)g.ty, g.d3 ? slice + z : 0), MTLSizeMake((NSUInteger)g.tw, (NSUInteger)g.tth, 1),
                                   ab, ao + z * img + pad, pitch, img);
-    int shift = rb_copy_shift(t, mt);   // into the guest's order
-    if (shift && !rb_swap_gpu(ab.gpuAddress + ao + pad, pitch, img, ab.gpuAddress + ao + pad, pitch, img, (size_t)(g.xb1 - g.xb0), g.rows, n, shift)) return;
-    gsb_swz(t, &g, n, ab.gpuAddress + ao, pitch, img);
+    int shift = rb_copy_shift(t, mt);   // into the guest's order (gsbq_add stores such formats at once)
+    if (shift && !rb_swap_gpu(ab.gpuAddress + ao + pad, pitch, img, ab.gpuAddress + ao + pad, pitch, img, (size_t)(g.xb1 - g.xb0), g.rows, n, shift)) return 0;
+    return gsb_swz_(t, &g, n, ab.gpuAddress + ao, pitch, img, mode);
 }
+static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) { gsb_store_(t, mt, level, slice, n, r, GSB_NOW); }
 // After a buffer-to-texture copy into it: the region from the copy's source, at GPU address src (its first texel; rows row apart, images img apart), which holds the storage's bytes
 static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r, uint64_t src, size_t row, size_t img) {
     int bw, bh;
     if (!n || !gsb_target(t) || !nvn_fmt_bpb(t->d.format, &bw, &bh) || bw <= 0 || bh <= 0) return;
+    gsbq_order(t);
     gsb_geo g;
     if (r->xoffset < 0 || r->yoffset < 0 || r->xoffset % bw || r->yoffset % bh || gsb_geom(t, level, slice, n, r, &g)
         || (uint32_t)((r->width + bw - 1) / bw) * g.bpb != g.xb1 - g.xb0 || (uint32_t)((r->height + bh - 1) / bh) != g.rows) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
@@ -8253,13 +8279,125 @@ static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
     for (int i = 0; i < g_nrtm; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[g_rtm[i].att];
         g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_rtm[i].n = pd.renderTargetArrayLength > 1 ? (unsigned)pd.renderTargetArrayLength : 1; }
 }
-// After the pass has ended, every layer it drew. The stores open the copy encoder, which is closed again: callers of rp_end may open an encoder of their own next and rely on none being
-// open (with it left open, Tears of the Kingdom stopped presenting on loading its opening at frame 1983)
+// Stores of passes deferred to a batch (DM_NVN_GPU_STORAGE_DEFER, on by default; 0 stores each pass's targets when it ends, as before). Stored one by one, each pass into such a target
+// was followed by a compute encoder of its own with barriers on both sides: Mario Kart 8 Deluxe draws its reflection probes as 64 tiny passes a frame into small cube textures in a
+// pool the CPU can read (six faces as six attachments, 32x32 and smaller), and each took 98-180 µs on an M1 Max with its store against 39-43 µs without, 9-11.6 ms of a two-player
+// frame on an iPad Air (M1). A pass's stores are queued instead (gsbq_add), with the bookkeeping they make where the GPU wrote (GSB_NOTE: page tracking, upload holds, epochs), and
+// land together (gsbq_land), still in the same command buffer: the stores a pass's targets need are the same whenever they run, since the host texture holds what the GPU wrote
+// until something writes it again, and a later write into it queues its own store, which replaces the earlier one. What may not move past a queued store is GPU work over its
+// bytes, so the queue lands before
+//  - the end of the command buffer (cb_seal: every commit, and so every fence and upload batch after it);
+//  - every replay op that may touch memory: copies, fills, updates and dispatches (gsbq_op; a copy, fill or update over neither the queued bytes nor the open pass's stored targets
+//    stays out of it, gsbq_mem_guard), dispatches run ahead of a pass (cs_hoist_try) and multi-draw records copied ahead (mdx_prescan);
+//  - a draw that reads or writes the bytes as memory: vertex, index, indirect, uniform or storage buffers, buffer textures and linear textures, transform feedback (gsbq_draw);
+//  - a store made at once over the same bytes (gsbq_order: a sparse texture's, a red / blue exchanged format's, a linear texture's, a copy's or a clear's);
+//  - and the first draw of a pass that stores nothing (gsbq_draw), where no pass is open and landing costs nothing more: what stays queued is a run of passes that all store.
+// An inline update the shadows defer (mtl_sub_update) and a queued store never overlap: an update over queued bytes lands them first (gsbq_mem_guard), and a store over a deferred update
+// is made at once, before it, as it was. Faces of one level that a pass draws as consecutive attachments are one store
+enum { GSBQ_MAX = 128, GSBQ_RN = 16 };
+static uint32_t g_exec_op = OP_END;   // the replay op being run (mtl_exec, from before the work its predecessors left for it); OP_END outside the replay
+// Whether a replay op keeps the queue: one that touches no memory, or only what gsbq_draw and gsbq_mem_guard check first. Any other (gsbq_op) lands it before it, and a pass that ends
+// while it runs (rp_end, also before it: lazy clears landed for it, an unbind made final) is stored at once, as it was: what the op does next could read the stored bytes. Draws and
+// dispatches among them: their own work may end the pass and read memory next (index conversion, geometry and tessellation kernels, multi-draw records, the dispatch itself)
+static int gsbq_keeps(uint32_t op) {
+    switch (op) {
+    case OP_END: case OP_JUMP: case OP_BEGIN: case OP_CALL: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_BARRIER: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+    case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND:   // queries, events and fences: written by the CPU at completion (post)
+    case OP_COPY_B2B: case OP_UPDATE_UB: case OP_CLEAR_BUF:   // gsbq_mem_guard
+    case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
+    case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET:
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_TF_BIND: case OP_RAST_DISCARD:
+    case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_BIND_AS:
+        return 1;
+    default: return 0;
+    }
+}
+typedef struct { tex_t t; void *tex; unsigned level, slice, n; } gsbq_job;   // tex: the host texture, retained until the store lands
+static gsbq_job g_gsbq[GSBQ_MAX]; static int g_gsbq_landing;
+static uint64_t g_gsbq_lo[GSBQ_RN], g_gsbq_hi[GSBQ_RN], g_gsbq_env_lo = UINT64_MAX, g_gsbq_env_hi; static int g_gsbq_rn;   // the queued stores' storage (merged ranges, their span)
+static uint64_t g_gsbq_queued, g_gsbq_batches, g_gsbq_early, g_gsbq_now;
+void mtl_gsbq_stats(uint64_t *queued, uint64_t *batches, uint64_t *early, uint64_t *now) { *queued = g_gsbq_queued; *batches = g_gsbq_batches; *early = g_gsbq_early; *now = g_gsbq_now; }   // hle_nvn.c's storage line
+static int gsbq_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GPU_STORAGE_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GPU_STORAGE_DEFER=0: a pass's targets are stored into their storage when it ends"); } return v; }
+static int gsbq_hits(uint64_t lo, uint64_t hi) {
+    if (!g_ngsbq || hi <= lo || hi <= g_gsbq_env_lo || lo >= g_gsbq_env_hi) return 0;
+    for (int i = 0; i < g_gsbq_rn; i++) if (lo < g_gsbq_hi[i] && g_gsbq_lo[i] < hi) return 1;
+    return 0;
+}
+static void gsbq_range(uint64_t lo, uint64_t hi) {
+    if (lo < g_gsbq_env_lo) g_gsbq_env_lo = lo;
+    if (hi > g_gsbq_env_hi) g_gsbq_env_hi = hi;
+    for (int i = 0; i < g_gsbq_rn; i++) if (lo <= g_gsbq_hi[i] && g_gsbq_lo[i] <= hi) { g_gsbq_lo[i] = MIN(lo, g_gsbq_lo[i]); g_gsbq_hi[i] = MAX(hi, g_gsbq_hi[i]); return; }
+    if (g_gsbq_rn < GSBQ_RN) { g_gsbq_lo[g_gsbq_rn] = lo; g_gsbq_hi[g_gsbq_rn++] = hi; return; }
+    int b = 0; uint64_t bd = UINT64_MAX;   // no slot left: the nearest range grows over it (a wider range only lands the queue sooner)
+    for (int i = 0; i < GSBQ_RN; i++) { uint64_t d = hi < g_gsbq_lo[i] ? g_gsbq_lo[i] - hi : lo > g_gsbq_hi[i] ? lo - g_gsbq_hi[i] : 0; if (d < bd) { bd = d; b = i; } }
+    g_gsbq_lo[b] = MIN(lo, g_gsbq_lo[b]); g_gsbq_hi[b] = MAX(hi, g_gsbq_hi[b]);
+}
+// Whether [lo, hi) meets the storage of a target of the open pass that is stored when it ends (rt_mirror_add)
+static int gsbq_rtm_hits(uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < g_nrtm; i++) { uint64_t a = (uint64_t)(uintptr_t)g_rtm[i].t.mem; if (lo < a + g_rtm[i].t.L.size && a < hi) return 1; }
+    return 0;
+}
+// Encode the queued stores, in the order they were queued. Ends the render pass first (compute work cannot run inside it; a pass it ends queues its stores here too). close: the copy
+// encoder is closed after them, as rt_mirror_flush does; not where the caller is in the middle of its own copies (gsbq_order, gsbq_mem_guard)
+static void gsbq_land_at(int close, const char *fn, int line) {
+    if (!g_ngsbq || g_gsbq_landing) return;
+    rp_end();
+    if (!g_ngsbq) return;   // the pass it ended was stored at once, and the queue with it (rp_end_at)
+    g_gsbq_landing = 1;
+    int n = g_ngsbq;
+    PD("M %llu %d queued stores into texture storage land in %s:%d (op %u)", g_stat_pass, n, fn, line, g_exec_op); g_ngsbq = 0; g_gsbq_rn = 0; g_gsbq_env_lo = UINT64_MAX; g_gsbq_env_hi = 0;
+    for (int i = 0; i < n; i++) {
+        id<MTLTexture> mt = CFBridgingRelease(g_gsbq[i].tex); g_gsbq[i].tex = NULL;
+        gsb_store_(&g_gsbq[i].t, mt, g_gsbq[i].level, g_gsbq[i].slice, g_gsbq[i].n, NULL, GSB_ENC);
+    }
+    g_gsbq_batches++;
+    if (close && g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    g_gsbq_landing = 0;
+}
+static void gsbq_order(const tex_t *t) {   // a store made at once: the queued ones over its bytes land before it
+    if (g_ngsbq && !g_gsbq_landing && t->mem && gsbq_hits((uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + t->L.size)) { g_gsbq_early++; gsbq_land(0); }
+}
+// A copy, fill or update of [lo, hi): the queued stores land first when it meets their bytes, and so do the open pass's (ended here) when it meets its stored targets
+static void gsbq_mem_guard(uint64_t lo, uint64_t hi) {
+    if (!(g_ngsbq | g_nrtm) || g_gsbq_landing || hi <= lo || !(gsbq_hits(lo, hi) || gsbq_rtm_hits(lo, hi))) return;
+    g_gsbq_early++; rp_end(); gsbq_land(0);
+}
+// After a pass: the store of n images from slice of level `level`, queued (or made at once: what gsbq_add cannot defer, or with DM_NVN_GPU_STORAGE_DEFER=0)
+static void gsbq_add(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n) {
+    uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
+    // At once: a sparse texture (its page table is taken where the store is encoded), a format whose red and blue the store exchanges, linear storage (zero-copy views read it in place),
+    // while an op that may touch memory runs (gsbq_keeps: what it does next would come before the store), and over an update the shadows defer (it lands later, after the store)
+    if (!gsbq_on() || !lo || (t->pool && nvn_sparse_pool(t->pool)) || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || rb_copy_shift(t, mt)
+        || !gsbq_keeps(g_exec_op) || (g_nubd && ubd_hits(lo, hi))) {
+        if (gsb_target(t)) { g_gsbq_now++; PD("M %llu store into texture storage made at once: ser=%llu %ux%u lv%u images %u+%u (op %u)", g_stat_pass, (unsigned long long)t->serial, t->d.width, t->d.height, level, slice, n, g_exec_op); }
+        gsb_store(t, mt, level, slice, n, NULL); return; }
+    if (!gsb_store_(t, mt, level, slice, n, NULL, GSB_NOTE)) return;   // not stored (gsb_missed says why where it matters)
+    for (int i = 0; i < g_ngsbq; i++)   // the same images stored again: the earlier store adds nothing, as the host texture holds the newer content
+        if (g_gsbq[i].t.serial == t->serial && g_gsbq[i].tex == (__bridge void *)mt && g_gsbq[i].level == level && g_gsbq[i].slice == slice && g_gsbq[i].n == n) {
+            CFRelease(g_gsbq[i].tex); memmove(&g_gsbq[i], &g_gsbq[i + 1], (size_t)(g_ngsbq - i - 1) * sizeof *g_gsbq); g_ngsbq--; break; }
+    if (g_ngsbq == GSBQ_MAX) gsbq_land(0);
+    g_gsbq[g_ngsbq++] = (gsbq_job){*t, (void *)CFBridgingRetain(mt), level, slice, n};
+    gsbq_range(lo, hi);
+    PD("M %llu store into texture storage queued: ser=%llu %ux%u lv%u images %u+%u (%d queued)", g_stat_pass, (unsigned long long)t->serial, t->d.width, t->d.height, level, slice, n, g_ngsbq);
+    if (!g_gsbq_queued++) MLOG("stores into GPU textures' storage deferred to a batch: first ser=%llu %ux%ux%u format %#x level %u, %u images from %u (pass %llu)",
+                               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, level, n, slice, g_stat_pass);
+}
+// After the pass has ended, every layer it drew: queued (gsbq_add), consecutive layers of one texture's level as one store (a cube drawn as six attachments). A store made here opens
+// the copy encoder, which is closed again: callers of rp_end may open an encoder of their own next and rely on none being open (with it left open, Tears of the Kingdom stopped presenting
+// on loading its opening at frame 1983)
 static void rt_mirror_flush(void) {
     int n = g_nrtm; g_nrtm = 0;
     for (int i = 0; i < n; i++) {
-        id<MTLTexture> mt = CFBridgingRelease(g_rtm[i].tex);
-        gsb_store(&g_rtm[i].t, mt, g_rtm[i].level, g_rtm[i].slice, g_rtm[i].n, NULL);
+        if (!g_rtm[i].tex) continue;   // taken into an earlier one
+        id<MTLTexture> mt = CFBridgingRelease(g_rtm[i].tex); g_rtm[i].tex = NULL;
+        unsigned slice = g_rtm[i].slice, cnt = g_rtm[i].n;
+        for (int grew = 1; grew;) {
+            grew = 0;
+            for (int j = i + 1; j < n; j++)
+                if (g_rtm[j].tex && g_rtm[j].tex == (__bridge void *)mt && g_rtm[j].t.serial == g_rtm[i].t.serial && g_rtm[j].level == g_rtm[i].level && g_rtm[j].slice == slice + cnt) {
+                    cnt += g_rtm[j].n; CFRelease(g_rtm[j].tex); g_rtm[j].tex = NULL; grew = 1; }
+        }
+        gsbq_add(&g_rtm[i].t, mt, g_rtm[i].level, slice, cnt);
     }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
@@ -8288,6 +8426,7 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
     if (g_nubd && g_nubd >= ubd_lazy()) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update); across passes they wait for the next copy or dispatch (blit_raw)
     if (g_nbcrt) bcrt_flush();   // blocks drawn into shadows go back into their compressed textures
     if (g_nrtm) rt_mirror_flush();
+    if (g_ngsbq && !gsbq_keeps(g_exec_op)) gsbq_land(1);   // ended for an op that may touch memory next: the queued stores come before it (gsbq_keeps)
     if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }   // sides of compressed-alias pairs the pass wrote go into their other sides, after the shadows' blocks (bcrt_flush); the copy encoder is closed again, as rt_mirror_flush does
     if (g_nua_pend) ua_flush(1);
     AP_E(0);
@@ -21919,6 +22058,92 @@ static inline __attribute__((always_inline)) int ubd_conflict(__unsafe_unretaine
 // The same for a dispatch: updates kept past their pass (DM_NVN_UB_LAZY) land before a dispatch that reads or writes their memory through a storage buffer or its indirect arguments, or reads a
 // part of a uniform binding the shadows cannot give (else they would land after it, at the next copy into the encoder it shares, dispatch_enc). Uniform reads they cover take shadows (encode_args)
 static int ubd_conflict_cs(NvShader *cs, uint64_t ind) { return (ind && ubd_hits(ind, ind + 12)) || ubd_conflict_sh(cs, 5); }
+// Queued stores into GPU textures' storage (gsbq_add) against a draw: whether the draw reads or writes their bytes as memory. A size the binding does not give is the rest of its pool's buffer
+static uint64_t gsbq_rest(uint64_t a) { void *mb; uint64_t mo; if (!mtl_addr(a, 1, &mb, &mo)) return UINT64_MAX - a; uint64_t len = ((__bridge id<MTLBuffer>)mb).length; return len > mo ? len - mo : 1; }
+static int gsbq_buf(uint64_t a, uint64_t n) { return a && gsbq_hits(a, n && n <= UINT64_MAX - a ? a + n : a + gsbq_rest(a)); }
+static int gsbq_tex(int tid) {   // caller holds g_rmu: a buffer texture or a linear one reads its storage in place; any other is read from its host texture
+    if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].gone) return 0;
+    const tex_t *t = &g_treg[tid].t; uint64_t lo = (uint64_t)(uintptr_t)t->mem;
+    if (!lo) return 0;
+    if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) { int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); return gsbq_hits(lo, lo + (uint64_t)t->d.width * (uint64_t)(bpb > 0 ? bpb : 16)); }
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return gsbq_hits(lo, lo + t->L.size);
+    return 0;
+}
+static int gsbq_stage(__unsafe_unretained NvShader *sh, int st) {
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_SAMPD: case NVN_RB_SAMPA: case NVN_RB_SAMPP: case NVN_RB_SAMPH: case NVN_RB_SUPPORT: case NVN_RB_C1:
+        case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN: case NVN_RB_BORDER: case NVN_RB_GEOMETRY: case NVN_RB_TEXQUERY:
+        case NVN_RB_TEX: case NVN_RB_TBUF: case NVN_RB_IMG: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXP: case NVN_RB_TEXH: case NVN_RB_IMGP: break;   // the host's own data; textures below
+        case NVN_RB_CBUF: case NVN_RB_UBOP:
+            if (b->reg < 16) { const p_bind_buf *u = &S.ubo[st][b->reg]; if (gsbq_buf(u->addr, b->kind == NVN_RB_CBUF && u->size ? cb_len(sh, b->reg, u->size) : u->size)) return 1; }
+            break;
+        case NVN_RB_SBUFP: if (b->reg >= 16 || gsbq_buf(S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size)) return 1; break;
+        case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: case NVN_RB_IMGU: case NVN_RB_TBUFU:   // a handle or an address the shader reads from a uniform buffer
+            if (b->reg < 16 && gsbq_buf(S.ubo[st][b->reg].addr, S.ubo[st][b->reg].size)) return 1;
+            if (b->soff && b->sreg < 16 && gsbq_buf(S.ubo[st][b->sreg].addr, S.ubo[st][b->sreg].size)) return 1;
+            if (b->kind == NVN_RB_SBUFU) return 1;   // the storage buffer it names may be anywhere
+            break;
+        default: return 1;   // global memory (GMEM, GMEML), a pushed address (SBUFQ), ray tracing data, a kind added later: anywhere
+        }
+    }
+    if ((unsigned)st >= NVN_RESOURCE_STAGES) return 0;
+    const uint8_t *texs; int ntexs = sh_tex_list(sh, &texs);
+    if (!ntexs) return 0;
+    int hit = 0;
+    os_unfair_lock_lock(&g_rmu);   // as ubd_conflict_textures
+    for (int ti = 0; ti < ntexs && !hit; ti++) {
+        const nvn_rbind *b = &sh->rf.b[texs[ti]];
+        switch (b->kind) {
+        case NVN_RB_TEXP: hit = b->f1d || b->dtt == MTLTextureTypeTextureBuffer; break;   // selected on the GPU: a buffer texture may be any
+        case NVN_RB_TEXH: case NVN_RB_IMGP: hit = b->dtt == MTLTextureTypeTextureBuffer; break;
+        case NVN_RB_TEX: case NVN_RB_TBUF: hit = gsbq_tex(bound_tex_id(bound_tex(st, b->reg))); break;
+        case NVN_RB_TEXU: case NVN_RB_TBUFU:
+            for (int k = 0; k < (b->n ? b->n : 1) && !hit; k++) hit = gsbq_tex(ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8u * (unsigned)k) : ubo_bind_handle(st, b)));
+            break;
+        case NVN_RB_IMG: hit = b->reg < 32 && gsbq_tex(bound_tex_id(bound_img(st, b->reg))); break;
+        case NVN_RB_IMGU: hit = gsbq_tex(ubo_tex_id(ubo_handle(st, b->reg, b->off))); break;
+        case NVN_RB_TEXD: for (int k = 0; k < b->n && k < 128 && !hit; k++) hit = gsbq_tex(bound_tex_id(bound_handle(S.tex[st][k] ? S.tex[st][k] : S.tex[st][NVN_SEPTEX_SLOT0 + k]))); break;
+        case NVN_RB_TEXA: for (int k = 0; k < b->n && !hit; k++) hit = gsbq_tex(bound_tex_id(c2_handle(st, b->off + 8u * (unsigned)k))); break;
+        default: break;
+        }
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    return hit;
+}
+static int gsbq_draw_hits(const p_draw *dw, const p_draw_idx *di) {
+    if (S.tf_on || (dw && dw->prim == DM_PRIM_MESH_TASKS)) return 1;   // transform feedback writes its buffers; task and mesh draws are not walked here
+    if (dw ? dw->mdi_cnt : di->mdi_cnt) return 1;   // an indirect-count multi-draw's records and count
+    uint64_t ind = dw ? dw->ind : di->ind;
+    if (ind && gsbq_buf(ind, 20)) return 1;
+    if (di && di->ibuf && gsbq_buf(di->ibuf, di->ind || di->count <= 0 ? 0 : (uint64_t)di->count * (di->itype == 0 ? 1u : di->itype == 1 ? 2u : 4u))) return 1;
+    __unsafe_unretained NvProg *pr = S.prog ? PROG_GET(S.prog) : nil;
+    for (unsigned m = pr && pr->sh[0] ? vs_streams(&pr->sh[0]->rf) : 0xffffu; m; m &= m - 1) { int s = __builtin_ctz(m); if (s < 16 && gsbq_buf(S.vbuf[s].address, S.vbuf[s].size)) return 1; }
+    for (int k = 0; k < R.rt.n && k < 8; k++) { const tex_t *t = R.rt.color[k];   // a linear target is drawn into its storage in place
+        if (t && t->mem && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && gsbq_hits((uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + t->L.size)) return 1; }
+    for (int st = 0; pr && st < 5; st++) if (pr->sh[st] && gsbq_stage(pr->sh[st], st)) return 1;
+    return 0;
+}
+// Before a draw while stores are queued (replay op level, before any of the draw's own work): the queue lands before the first draw of a pass that stores nothing, where no pass is
+// open, and before a draw over its bytes, which ends the open pass first (see gsbq_add)
+static void gsbq_draw(const p_draw *dw, const p_draw_idx *di) {
+    if (!g_enc) {
+        int stores = 0;
+        for (int k = 0; k < R.rt.n && k < 8 && !stores; k++) stores = R.rt.color[k] && gsb_target(R.rt.color[k]);
+        if (!stores) { gsbq_land(1); return; }
+    }
+    if (gsbq_draw_hits(dw, di)) { g_gsbq_early++; PD("M %llu a draw reads or writes the bytes of a queued store into texture storage: the stores land first", g_stat_pass); rp_end(); gsbq_land(1); }
+}
+// Before each replay op while stores are queued: one that may touch memory (gsbq_keeps) lands them first; one in a pass ends it only for what it reads outside any one draw
+static void gsbq_op(uint32_t op) {
+    if (gsbq_keeps(op)) return;
+    switch (op) {
+    case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: return;   // in their cases: gsbq_draw; a dispatch run ahead of the pass encodes nothing here
+    case OP_MULTI_DRAW: case OP_TF_STATE: g_gsbq_early++; rp_end(); gsbq_land(1); return;   // records read, feedback state saved and restored
+    default: if (!g_enc) gsbq_land(1); return;   // copies with textures, texture clears, DrawTexture, DLSS, ray tracing: they end the pass themselves (rp_end_at lands then)
+    }
+}
 // Draws of an indirect-count multi-draw (hle_nvn.c nvnCommandBufferMultiDrawElementsIndirectCount): draw i is made only while i < the u32 count the game's GPU culling wrote earlier in the
 // submission. Metal cannot skip draws by a count in GPU memory. Most such draws are masked on the GPU (mdx_run below); the rest (quads, fans and 8-bit indices, whose records ixc_run
 // converts, and records or counts in no Metal buffer) wait here: before the first such draw after GPU writes (a dispatch, copy, update or fill since the last wait, g_wr_epoch; or a new
@@ -22029,6 +22254,7 @@ static void mdx_prescan(void) {
     static uint64_t ep = ~0ull, sub; static int mode = -1; if (mode < 0) mode = sw_mode("DM_NVN_MDX_PRESCAN", 1);
     if (!g_mdx_runs || !sw_on(mode) || (ep == g_mdx_epoch && sub == g_sub_serial)) return;
     ep = g_mdx_epoch; sub = g_sub_serial; g_mdx_pre++;
+    gsbq_land(1);   // the records it copies ahead may lie under queued stores into texture storage (gsbq_add); no pass is open here
     mdx_run(NULL, NULL);
 }
 // The draws of one multi-draw are recorded back to back with the same state, and only the first few are live: each one replayed right after the one before it (no op between them,
@@ -22321,6 +22547,7 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
             if (csh_hit(wr, nwr, rd, nrd)) { g_csh_stop[3]++; break; }   // the draws before it read what it writes
             if (g_csh_n >= CSH_MAX) { g_csh_stop[4]++; break; }
             PD("H %llu dispatch %s moved ahead of the pass%s", g_stat_pass + 1, cs->key, depth ? " (samples the pass's depth, which no draw before it wrote)" : "");
+            gsbq_land(1);   // queued stores into texture storage come before work that reads memory (gsbq_add); no pass is open here
             dispatch(dp); g_csh_op[g_csh_n++] = q; g_csh_moved++; g_csh_depth += depth; moved++;
             continue; }
         if (hq.op == OP_TF_STATE) { g_csh_stop[5]++; break; }   // saves/restores counters in GPU memory
@@ -25906,6 +26133,7 @@ void mtl_exec(const uint8_t *p) {
             { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         }
         const void *a = p + 8;
+        g_exec_op = h.op;   // before the work earlier ops left for it, which may end a pass (gsbq_keeps)
         if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_ndraw_copy) != 0, 0)) {
             if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
@@ -25918,6 +26146,7 @@ void mtl_exec(const uint8_t *p) {
                 if (!keep) rp_end();
             }
         }
+        if (__builtin_expect(g_ngsbq != 0, 0)) gsbq_op(h.op);   // stores into GPU textures' storage queued (see gsbq_add)
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
@@ -26045,10 +26274,11 @@ void mtl_exec(const uint8_t *p) {
                 g_mdx_epoch++;
                 break;
             case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
-                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(dw->prim == DM_PRIM_MESH_TASKS, 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
+                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); if (__builtin_expect(g_ngsbq != 0, 0)) gsbq_draw(dw, NULL); cp_stamp cs = cp_begin(); if (__builtin_expect(dw->prim == DM_PRIM_MESH_TASKS, 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
             case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
                 const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
+                if (__builtin_expect(g_ngsbq != 0, 0)) gsbq_draw(NULL, di);
                 if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
                 g_draw_copy_ib = g_enc ? di->ibuf : 0;
                 cp_end(5, cs); g_exec_next = NULL; break; }
@@ -26098,6 +26328,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_BIND_AS: as_exec_bind(a); break;
             case OP_RT_DISPATCH: g_fb_tiled_bar = 0; dispatch_rays(a); break;
             case OP_DISPATCH: if (g_csh_n && csh_take(p)) { PD("H %llu dispatch already run ahead of the pass", g_stat_pass); break; }
+                if (__builtin_expect(g_ngsbq != 0, 0) && !g_enc) gsbq_land(1);   // as any op that may touch memory (gsbq_op); one in a pass ends it, and rp_end_at lands them
                 g_fb_tiled_bar = 0; dispatch(a); break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4);   // ordered at the next draw pass (barrier_game); inside a pass with shader writes, the pass ends first (swrite_note); in one without, before its next write (prog_swrites)
                 int order = g_enc && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT));

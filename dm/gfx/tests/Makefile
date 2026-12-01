@@ -494,6 +494,9 @@ check_t_rast_discard: t_rast_discard
 t_cpu_storage: t_cpu_storage.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_cpu_storage.m $(MTL_T_SRC) $(FW)
 check_t_cpu_storage: RUN_ENV = MTL_DEBUG_LAYER=1
+t_gsb_defer: t_gsb_defer.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_gsb_defer.m $(MTL_T_SRC) $(FW)
+check_t_gsb_defer: RUN_ENV = MTL_DEBUG_LAYER=1
 t_copy_missing: t_copy_missing.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_missing.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_copy_missing
