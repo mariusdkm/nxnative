@@ -465,6 +465,85 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
     char th[64]; commit_thread_name(th, sizeof th);
     MLOG("[RED] slow queue commit: %.1f ms at %s on thread %s%s (#%llu)", dt / 1e6, site, th, on_feedback_q() ? ", on the feedback queue" : "", (unsigned long long)k);
 }
+// GPU clock keep-alive (DM_GPU_KEEPALIVE, opt-in experiment; a workaround for a platform limit, not a fix of a cause). The iPad's GPU governor can sit at its lowest clock while a
+// game is GPU-late: the game waits for its newest fence, then its CPU work leaves the GPU idle, so the GPU reads ~75-80 % busy and the clock is never raised (Mario Kart 8 Deluxe on
+// an iPad Air M1: the same pass 520 us against 170-300, frames of 25 ms for ~8 ms of work at full clock). A blocking SyncWait on the newest fence arms it for <hold> frames. While
+// armed, after each commit on g_q4 (rx_mark_locked) a thread waits for the GPU's signal of that commit (g_rx_ev); if no later commit came by then, the GPU is idle and the thread
+// feeds a queue of its own short ALU chunks (DM_GPU_KEEPALIVE_CHUNK iterations, about 0.2-0.4 ms on an M1), two ahead, until the host commits again, so the governor sees the idle
+// time as busy. The stop is decided on the CPU: a kernel spinning on a word the CPU writes does not see the write for seconds on an M1 Pro (GPU caches). A stop costs up to two chunks
+// running beside the game's next work, on the other queue. [keepalive] line every 300 frames: gaps filled, chunks and their GPU time
+static _Atomic uint64_t g_cur_frame;
+static int g_ka_hold; static uint32_t g_ka_tg = 8, g_ka_chunk = 4096;
+static id<MTLCommandQueue> g_ka_q; static id<MTLComputePipelineState> g_ka_ps; static id<MTLBuffer> g_ka_out; static dispatch_queue_t g_ka_dq;
+static _Atomic uint64_t g_ka_seq, g_ka_until, g_ka_arms, g_ka_gaps, g_ka_n, g_ka_gpu_ns, g_ka_long;
+enum { KA_AHEAD = 2, KA_CHUNKS_MAX = 128 };   // chunks queued ahead of the GPU; chunks at most in one gap (a bound if the host stops committing)
+static void ka_init(void) {
+    const char *e = getenv("DM_GPU_KEEPALIVE"); int h = e ? atoi(e) : 0;
+    if (h <= 0) return;
+    if ((e = getenv("DM_GPU_KEEPALIVE_TG")) && atoi(e) > 0) g_ka_tg = (uint32_t)atoi(e);
+    if ((e = getenv("DM_GPU_KEEPALIVE_CHUNK")) && atoi(e) > 0) g_ka_chunk = (uint32_t)atoi(e);
+    static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void dm_keepalive(constant uint &n [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {\n"
+        "  float a = float(tid) * 1e-3f, b = 1.0001f;\n"
+        "  for (uint i = 0; i < n; i++) { a = fma(a, b, 1e-7f); b = fma(b, 0.99999f, 1e-6f); }\n"
+        "  if (a == 12345.678f) out[0] = tid;\n}\n";   // the store keeps the loop's work live; it never happens
+    NSError *err = nil; id<MTLLibrary> lib = dev_lib(src, &err);
+    id<MTLFunction> f = lib ? dev_fn(lib, @"dm_keepalive", nil, &err) : nil;
+    g_ka_ps = f ? dev_cps(f, &err) : nil;
+    g_ka_q = [g_dev newCommandQueue];
+    g_ka_out = [g_dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    if (!g_ka_ps || !g_ka_q || !g_ka_out) { MLOG("[RED] DM_GPU_KEEPALIVE: off, its kernel or queue could not be made (%s)", err ? err.localizedDescription.UTF8String : "no buffer or queue"); return; }
+    g_ka_q.label = @"dm.gpu-keepalive";
+    g_ka_dq = dispatch_queue_create("dm.gpu-keepalive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    g_ka_hold = h == 1 ? 120 : h;
+    MLOG("DM_GPU_KEEPALIVE: on, armed for %d frames by each blocking SyncWait on the newest fence; chunks of %u iterations, %u threadgroups of 32", g_ka_hold, g_ka_chunk, g_ka_tg);
+}
+static int ka_on(void) { static dispatch_once_t once; dispatch_once(&once, ^{ ka_init(); }); return g_ka_hold > 0; }
+static void ka_arm(void) {   // the game blocks on its newest fence: the GPU is late this frame
+    if (!ka_on()) return;
+    atomic_store_explicit(&g_ka_until, atomic_load(&g_cur_frame) + (uint64_t)g_ka_hold, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ka_arms, 1, memory_order_relaxed);
+}
+static void ka_report(uint64_t f) {
+    static uint64_t pf, pa, pg, pn, pt, pl; static _Atomic int busy;
+    if (f < pf + 300 || atomic_exchange(&busy, 1)) return;
+    if (pf) {
+        uint64_t a = atomic_load(&g_ka_arms), g = atomic_load(&g_ka_gaps), n = atomic_load(&g_ka_n), t = atomic_load(&g_ka_gpu_ns), l = atomic_load(&g_ka_long); double nf = (double)(f - pf);
+        MLOG("[keepalive] up to frame %llu: armed by %llu blocking newest-fence waits; %.2f gaps filled a frame (%llu reached %d chunks), %.2f chunks a frame, GPU %.3f ms a frame (%.3f ms a chunk)",
+             (unsigned long long)f, (unsigned long long)(a - pa), (g - pg) / nf, (unsigned long long)(l - pl), (int)KA_CHUNKS_MAX, (n - pn) / nf, (t - pt) / 1e6 / nf, n > pn ? (t - pt) / 1e6 / (double)(n - pn) : 0.0);
+        pa = a; pg = g; pn = n; pt = t; pl = l;
+    }
+    pf = f; atomic_store(&busy, 0);
+}
+static void ka_gap(id<MTLSharedEvent> ev, uint64_t s) {   // on g_ka_dq: fill the GPU's idle time after commit s, until the next commit
+    if (atomic_load(&g_ka_seq) != s) return;   // a later commit came: its own call fills the gap after it
+    if (![ev waitUntilSignaledValue:s timeoutMS:1000] || atomic_load(&g_ka_seq) != s) return;   // the GPU is still busy with later work, or never got there
+    atomic_fetch_add(&g_ka_gaps, 1);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(KA_AHEAD); uint32_t n = g_ka_chunk; int c = 0;
+    for (; c < KA_CHUNKS_MAX; c++) {
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (atomic_load(&g_ka_seq) != s) { dispatch_semaphore_signal(sem); break; }   // the host committed: stop feeding
+        id<MTLCommandBuffer> cb = [g_ka_q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:g_ka_ps]; [ce setBytes:&n length:4 atIndex:0]; [ce setBuffer:g_ka_out offset:0 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(g_ka_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [ce endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> d) {
+            atomic_fetch_add(&g_ka_n, 1);
+            if (d.status == MTLCommandBufferStatusCompleted && d.GPUEndTime > d.GPUStartTime) atomic_fetch_add(&g_ka_gpu_ns, (uint64_t)((d.GPUEndTime - d.GPUStartTime) * 1e9));
+            dispatch_semaphore_signal(sem);
+        }];
+        [cb commit];
+    }
+    if (c == KA_CHUNKS_MAX) atomic_fetch_add(&g_ka_long, 1);
+}
+static void ka_commit(id<MTLSharedEvent> ev, uint64_t s) {   // after a commit on g_q4 signalled ev with s (rx_mark_locked)
+    if (!ka_on()) return;
+    atomic_store(&g_ka_seq, s);   // stops the filling of the gap before
+    uint64_t f = atomic_load(&g_cur_frame); ka_report(f);
+    if (f >= atomic_load_explicit(&g_ka_until, memory_order_relaxed)) return;
+    dispatch_async(g_ka_dq, ^{ ka_gap(ev, s); });
+}
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
@@ -3779,6 +3858,7 @@ static void post_early(uint64_t fence) {
 }
 static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     if (g_done >= fence) { if (ws_on()) ws_put(site, 0, 0); return 1; }
+    if (site == WS_SYNC_NEWEST) ka_arm();   // the game blocks on the GPU's newest work: DM_GPU_KEEPALIVE
     if (timeout_ns > 0 && fence <= g_fence) rec_wake_for_fence(fence);
     uint64_t w0 = ws_t0();
     if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
