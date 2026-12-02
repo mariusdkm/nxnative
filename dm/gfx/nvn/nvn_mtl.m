@@ -3410,13 +3410,14 @@ static uint64_t seg_idle_before(seg_clk *sc, uint64_t ns, uint64_t c0) {
     }
     return idle;
 }
+static uint64_t g_tslog_back;   // DM_NVN_TSLOG: how far place_back moved the last report (ns); post_run's reports are written under g_post_mu, one at a time
 static uint64_t place_back(seg_clk *sc, uint64_t ns, uint64_t c0, uint64_t off) {   // how far a report at ns moves back on the timeline; off: its submission's (sub_place)
     int m = ts_mode(); uint64_t back = off;
     if (sc && (m == 1 || m == 3)) back += seg_idle_before(sc, ns, c0);
-    return back < ns ? back : 0;
+    return g_tslog_back = back < ns ? back : 0;
 }
 static uint64_t rep_ticks(const post_op *o, seg_clk *sc, uint32_t last, uint64_t c0, uint64_t c1, uint64_t off) {   // the time a counter report records (NVN's raw unit, nvn_timestamp.h); c0 / c1: the last segment's GPU start / end on the guest clock; off: sub_place's
-    int top = o->type == 0x10; uint64_t ns = 0;
+    int top = o->type == 0x10; uint64_t ns = 0; g_tslog_back = 0;
     uint32_t bi = o->seg + !top;
     if (sc && bi < sc->nb && g_ts_heap) {   // Map the GPU boundary through the paired CPU sample. Reading the guest clock later adds CPU scheduling delay to the timestamp.
         NSData *d = [g_ts_heap resolveCounterRange:NSMakeRange(sc->b[bi], 1)]; const MTL4TimestampHeapEntry *e = d.bytes; MTLTimestamp cpu = 0, gpu = 0; [g_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
@@ -3680,12 +3681,41 @@ static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
     g_line_fence = fence;
     return off;
 }
+// Timestamp report log (DM_NVN_TSLOG=<n>, diagnostic): for the submissions completed while the frame counter reads a multiple of n, one [tslog] line with each submission's real GPU
+// start / end and each counter timestamp the game reads (T: TIMESTAMP_TOP, B: other types), in ms after the first of them, and how far place_back moved it (the host's translation gaps
+// taken out). What a game that times its GPU work from its reports sees, against what the GPU did. Called under g_post_mu (post_run), so the state needs no lock of its own
+static int tslog_every(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_TSLOG"); v = e ? atoi(e) : 0; if (v < 0) v = 0; if (v) MLOG("[tslog] counter timestamps the game reads, every %d frames (DM_NVN_TSLOG)", v); } return v; }
+static struct { uint64_t frame, base; int on; size_t len; char buf[3072]; } g_tsl;
+static void tslog_flush(void) {
+    if (g_tsl.on && g_tsl.len) MLOG("[tslog] F%llu:%s", (unsigned long long)g_tsl.frame, g_tsl.buf);
+    g_tsl.on = 0; g_tsl.len = 0; g_tsl.buf[0] = 0;
+}
+static void tslog_put(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void tslog_put(const char *fmt, ...) {
+    if (g_tsl.len + 1 >= sizeof g_tsl.buf) return;   // a full line keeps what it has; the rest of the frame is dropped
+    va_list ap; va_start(ap, fmt); int k = vsnprintf(g_tsl.buf + g_tsl.len, sizeof g_tsl.buf - g_tsl.len, fmt, ap); va_end(ap);
+    if (k > 0) g_tsl.len = MIN(g_tsl.len + (size_t)k, sizeof g_tsl.buf - 1);
+}
+static double tslog_ms(uint64_t ns) { return ns && g_tsl.base ? ((double)ns - (double)g_tsl.base) / 1e6 : 0; }
+// At the start of a submission's writes: begins a capture on a sampled frame, ends one once the frame counter moved on. c0 / c1: the submission's last segment's GPU start / end, guest ns
+static void tslog_sub(uint64_t fence, uint64_t first_gpu_start, uint64_t c1, uint64_t off) {
+    int every = tslog_every(); if (!every) return;
+    uint64_t f = atomic_load(&g_cur_frame);
+    if (g_tsl.on && f != g_tsl.frame) tslog_flush();
+    if (!g_tsl.on && f && f % (uint64_t)every == 0 && f != g_tsl.frame) { g_tsl.on = 1; g_tsl.frame = f; g_tsl.base = first_gpu_start ? first_gpu_start : c1; }
+    if (g_tsl.on) tslog_put(" | sub %llu gpu %.3f-%.3f placed back %.3f", (unsigned long long)fence, tslog_ms(first_gpu_start), tslog_ms(c1), off / 1e6);
+}
+static void tslog_rep(int top, uint64_t ticks) {
+    if (!g_tsl.on) return;
+    tslog_put(" %c%.3f(-%.3f)", top ? 'T' : 'B', tslog_ms(nvn_timestamp_to_ns(ticks)), g_tslog_back / 1e6);
+}
 static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     // A guest SyncWait may run completion on a thread whose outer pool never drains.
     // MTLBuffer.contents may autorelease its receiver; keep that lifetime inside the completed copy.
     @autoreleasepool {
     size_t n = r->n; post_op *ops = r->ops; seg_clk *sc = r->sc; uint32_t seg_last = r->seg_last;
     uint64_t off = sub_place(r, c0, c1);
+    if (tslog_every()) tslog_sub(atomic_load(&r->fence), sc && sc->ncm ? atomic_load(&sc->t[sc->cm[0]][0]) : c0, c1, off);
     // GPU stores have already landed in the shadow. Publish the observed
     // writes before synthesizing CPU reports and releasing the fence.
     if (r->gml) { gml_writeback(CFBridgingRelease(r->gml), r->fence); r->gml = NULL; }
@@ -3704,7 +3734,8 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
             for (int k = 0; k < l->n; k++) { g_vis_acc += ((const uint64_t *)((__bridge id<MTLBuffer>)l->s[k].buf).contents)[l->s[k].slot]; CFRelease(l->s[k].buf); }
             free(l); if (ops[i].mode == VIS_REPORT) { uint64_t rec[2] = {g_vis_acc, gpu_ticks()}; memcpy((void *)ops[i].addr, rec, sizeof rec); nvn_shadow_writeback(ops[i].addr, sizeof rec); }
         }
-        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off), rec[2] = {0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec); nvn_shadow_writeback(ops[i].addr, sizeof rec); }   // a timestamp report's counter field is 0, as on the GPU (see rc_value)
+        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off), rec[2] = {0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec); nvn_shadow_writeback(ops[i].addr, sizeof rec);   // a timestamp report's counter field is 0, as on the GPU (see rc_value)
+               if (g_tsl.on) tslog_rep(ops[i].type == 0x10, t); }
     }
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.
