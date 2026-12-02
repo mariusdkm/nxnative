@@ -150,7 +150,7 @@ int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial n
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole
 
 // The tables' sizes, and every object they hold (live entries first, then ghost ones). Caller holds g_smu
-typedef struct { uint32_t live, live_cap, ghost, retire_wait; uint64_t ghost_puts; } own_stats;
+typedef struct { uint32_t live, live_cap, ghost, retire_wait, retire_wait_live, retire_wait_ghost; uint64_t ghost_puts, retire_wait_bytes, retire_wait_rt_bytes; } own_stats;   // retire_wait_*: held by a live / a finalized (ghost) entry; bytes: allocatedSize, rt: render-target or shader-written textures
 own_stats own_stats_locked(void);
 void own_each_locked(void (^fn)(uint64_t serial, id o, int ghost));
 // Every entry, live or ghost, whose object gone() names goes (each serial noted, its ring slot freed, its object dropped as serial_del drops it); each(serial) is told of

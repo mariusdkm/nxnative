@@ -349,7 +349,22 @@ static void ghost_trim(unsigned budget) {
         ghost_del_locked(u->serial);
     }
 }
-void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
+// Idle entries whose object the replay layer has already retired go whatever the table's size, at most `budget` of them. NGHOST bounds the entries, not what they hold: an idle
+// ghost entry kept below NGHOST still holds its texture in g_retire_wait (own_retire_locked), resident, until a later put pushes the table past NGHOST. When finalized serials come
+// slowly that never happens: Mario Kart 8 Deluxe's dynamic resolution finalizes a 2-8 MB RG11B10 scene target at each size, a replayed record resolves the old serial once, and
+// the table sat at 425-512 entries with 118 such targets (560 MB) held into the Apple TV's memory limit, where 49,108 puts on the Nov 28 build had kept them moving. The entry
+// existed so a record replayed again soon finds its texture; once idle (GHOST_IDLE frames or GHOST_IDLE_SUBS submissions) and retired, it would only resolve anew, as past NGHOST
+static void ghost_trim_retired(unsigned budget) {
+    if (!g_retire_wait.n) return;
+    uint64_t frame = own_hook_frame(), sub = own_hook_submission();
+    for (ghost_use *u = g_ghost_lru, *next; budget && u; u = next) {
+        if (frame - u->frame < GHOST_IDLE && sub - u->sub < GHOST_IDLE_SUBS) break;   // every entry after it was used later
+        next = u->next;
+        const void *o = nvn_hm_get(&g_ghost, &u->serial); uintptr_t k = (uintptr_t)o;
+        if (o && nvn_hm_get(&g_retire_wait, &k)) { ghost_del_locked(u->serial); budget--; }   // frees u; the last holder going hands the object back to the queue (retire_resume)
+    }
+}
+void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(GHOST_TRIM); ghost_trim_retired(GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
 const void *own_ghost_ref_locked(uint64_t k) { return g_ghost.n ? nvn_hm_get(&g_ghost, &k) : NULL; }
 void own_ghost_each_locked(void (^fn)(uint64_t serial, id o)) {
     if (!g_ghost.n) return;
@@ -710,7 +725,17 @@ own_alias_unheld own_alias_unheld_locked(void) {
     }
     CFRelease(sized); return s;
 }
-own_stats own_stats_locked(void) { return (own_stats){.live = g_by_serial.n, .live_cap = g_by_serial.cap, .ghost = g_ghost.n, .retire_wait = g_retire_wait.n, .ghost_puts = g_ghost_puts}; }
+own_stats own_stats_locked(void) {
+    own_stats s = {.live = g_by_serial.n, .live_cap = g_by_serial.cap, .ghost = g_ghost.n, .retire_wait = g_retire_wait.n, .ghost_puts = g_ghost_puts};
+    for (uint32_t i = 0; g_retire_wait.n && i < g_retire_wait.cap; i++) {   // what the retired objects still held weigh, and who holds them
+        void *v = g_retire_wait.vals[i]; if (!v) continue;
+        if (serial_table_holds(v)) s.retire_wait_live++; else s.retire_wait_ghost++;
+        id o = (__bridge id)v; if (![o respondsToSelector:@selector(allocatedSize)]) continue;
+        uint64_t b = ((id<MTLResource>)o).allocatedSize; s.retire_wait_bytes += b;
+        if ([o respondsToSelector:@selector(usage)] && (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) s.retire_wait_rt_bytes += b;
+    }
+    return s;
+}
 void own_each_locked(void (^fn)(uint64_t serial, id o, int ghost)) {
     const nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
     for (int j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {

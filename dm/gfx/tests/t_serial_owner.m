@@ -622,6 +622,28 @@ int main(void) { @autoreleasepool {
         }
     }
 
+    {   // below NGHOST: an idle ghost entry whose object was retired goes (ghost_trim_retired); one in use, or idle but not retired, stays. Mario Kart 8 Deluxe's dynamic-resolution
+        // targets were held this way, 560 MB, with the table at 425-512 entries
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+        id<MTLTexture> q = [dev newTextureWithDescriptor:d], r = [dev newTextureWithDescriptor:d];
+        if (q && r) {
+            pthread_mutex_lock(&g_smu); own_drop_where_locked(^int(id o) { return ![o conformsToProtocol:@protocol(MTLTexture)]; }, NULL); pthread_mutex_unlock(&g_smu);   // the fillers above
+            [g_dropped removeAllObjects]; [g_dropped_keep removeAllObjects];
+            uint64_t gq = 99501, gr = 99502; uint32_t w0 = waiting();
+            tex_put(gq, q); tex_put(gr, r);
+            CHECK(ghost(gq) && ghost(gr) && ghost_n() < NGHOST, "two ghost entries, the table below NGHOST");
+            CHECK(retire(q) == 0 && waiting() == w0 + 1, "the retired object its ghost entry holds waits");
+            own_ghost_trim();
+            CHECK(ghost(gq) && waiting() == w0 + 1, "used within GHOST_IDLE frames, the retired object's entry stays");
+            step("ghost_trim_retired: in use");
+            idle(); own_ghost_trim();
+            CHECK(!ghost(gq) && waiting() == w0 && ndropped(q, 0) == 2 && retire(q) == 1, "idle and retired, its entry goes below NGHOST (its own drop) and the object is handed back to retirement (a second)");
+            CHECK(ghost(gr), "idle but not retired, an entry below NGHOST stays");
+            step("ghost_trim_retired: idle");
+        }
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }
