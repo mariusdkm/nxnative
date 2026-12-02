@@ -9435,14 +9435,17 @@ static NSString *pso_manifest_downloaded_path(void) {
     const char *save = getenv("DM_SAVE");
     return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_manifest.tsv.gz"] : nil;
 }
-// Read a prewarm list (plain UTF-8 or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported).
-static NSString *pso_manifest_read(NSString *path) {
-    NSData *raw = [NSData dataWithContentsOfFile:path];
+// Read a prewarm list's bytes (plain UTF-8 or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported). The output is sized from the
+// gzip trailer's ISIZE (the last member's length mod 2^32: exact for the single-member lists the tools write, a lower bound otherwise): growing it by doubling from
+// a guess left freed large blocks the size of the whole list in the malloc zone, charged to the process for the rest of the run (MK8D: 20,233 rows).
+static NSData *pso_manifest_read_data(NSString *path) {
+    NSData *raw = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
     if (!raw) return nil;
     const uint8_t *b = raw.bytes;
     if (raw.length >= 2 && b[0] == 0x1f && b[1] == 0x8b) {
-        if (raw.length > UINT32_MAX) return nil;
-        NSMutableData *out = [NSMutableData dataWithCapacity:raw.length < (1u << 24) ? raw.length * 4 : (1u << 26)];
+        if (raw.length > UINT32_MAX || raw.length < 18) return nil;
+        const uint8_t *t = b + raw.length - 4; uint32_t isize = t[0] | t[1] << 8 | t[2] << 16 | (uint32_t)t[3] << 24;
+        NSMutableData *out = [NSMutableData dataWithCapacity:isize >= raw.length ? isize : raw.length * 4];
         if (!out) return nil;
         z_stream zs = {0};
         if (inflateInit2(&zs, 15 + 32) != Z_OK) return nil;
@@ -9465,9 +9468,13 @@ static NSString *pso_manifest_read(NSString *path) {
         }
         inflateEnd(&zs);
         if (rc != Z_STREAM_END) return nil;
-        return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+        return out;
     }
-    return [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+    return raw;
+}
+static NSString *pso_manifest_read(NSString *path) {
+    NSData *d = pso_manifest_read_data(path);
+    return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
 }
 static _Atomic int g_warm_capped;   // warm_parse hit the row cap (skip arch_sweep; pso_user_record records skipped rows that a draw builds)
 static _Atomic int g_warm_budget_stop;   // 1 = OS memory pressure, 2 = low memory headroom (stops prewarm early)
@@ -15756,22 +15763,32 @@ static void warm_enqueue(WarmItem *item) {
 // The lists' lines as tasks; *lines: the lines they hold. max_lines > 0 caps total accepted rows (recording skipped count in *skipped and g_warm_capped).
 static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array]; NSMutableDictionary<NSString *, WarmTask *> *pairs = [NSMutableDictionary dictionary];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
+    NSMutableSet<NSString *> *stale = [NSMutableSet set]; long n = 0, drop = 0;
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];   // lines already taken, by a 64-bit FNV-1a of their bytes (a collision skips one row's prewarm; a draw still builds it)
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
     int capped = 0;
     for (NSString *path in paths) {
         if (capped) break;
         @autoreleasepool {
-            NSString *txt = pso_manifest_read(path);
-            if (!txt) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
-            { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
-              MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
-            for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
-                if (!line.length || [line hasPrefix:@"#"]) continue;
-                if (capped) { drop++; continue; }
-                if ([seen containsObject:line]) continue;
-                [seen addObject:line];
+            // One pass over the bytes, each line in its own autorelease pool: splitting the whole text into an array of lines (twice, with the count) and
+            // keeping every line in the dedup set held several copies of the list at once, and the zone kept those pages charged after they were freed
+            // (MK8D's 20,233 rows: +41 MiB charged malloc for the rest of the run, with nothing of it live).
+            NSData *data = pso_manifest_read_data(path);
+            if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
+            const char *p = data.bytes, *end = p + data.length; unsigned long nl = 0;
+            for (const char *eol; p < end; p = eol + 1) {
+              eol = memchr(p, '\n', (size_t)(end - p)); if (!eol) eol = end;
+              size_t len = (size_t)(eol - p); if (len && p[len - 1] == '\r') len--;
+              if (!len || p[0] == '#') continue;
+              nl++;
+              if (capped) { drop++; continue; }
+              uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)p[i]) * 0x100000001b3ull;
+              NSNumber *hn = @(h); if ([seen containsObject:hn]) continue;
+              [seen addObject:hn];
+              @autoreleasepool {
+                NSString *line = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
+                if (!line) continue;
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
                 WarmTask *t = nil;
                 if ([c[0] isEqualToString:@"C"] && c.count >= 2) {
@@ -15811,7 +15828,9 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                     [tasks addObject:t];
                 } else continue;
                 n++;
+              }
             }
+            MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl);   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
         }
     }
     atomic_store(&g_warm_capped, capped);

@@ -884,3 +884,11 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
   With covered targets going after 0.3 s, checked every 0.2 s, and the heaps and blocks at their normal waits, at 50 Hz, the race lived 1-2 s past the GO (peak 2,036 MB). The passing run had both the 60 Hz TV and the waits above, so it does not tell how much each did. `make -C dm/gfx/tests GAME=<id> check_t_dead_targets` covers the release path, which the shorter wait leaves unchanged.
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#apple-tv) 4.0.1 with the Booster Course DLC, Apple TV 4K 3rd generation (AppleTV14,1, tvOS 27.2.1).
+
+### Parsing a prewarm list left its size in freed memory for the rest of the run
+
+- **Symptom:** a run with the bundled prewarm list charged about 40 MB more malloc for the whole run than a run without it, though nothing of it was live (Mario Kart 8 Deluxe's `pso_manifest.tsv.gz`, 20,233 rows: 131 against 90 MB at 20 s on the Mac; `malloc_history` live bytes equal, `vmmap` zone dirty 82.7 against 38.7 MB).
+- **Cause:** `warm_parse_cap` (`nvn_mtl.m`) split the whole text into an array of lines twice (once only to count them for the log), every row's autoreleased components lived until the file ended, the dedup set kept a copy of every line, and `pso_manifest_read` grew the inflate output by doubling and copied it into an `NSString`. Several copies of the list were live at once; the zone kept their pages after they were freed.
+- **Fix:** general. `pso_manifest_read_data` returns the bytes (mapped for a plain list; the gzip output sized from the trailer's ISIZE, no copy), and the parse walks them once: each line in its own autorelease pool, duplicates by a 64-bit FNV-1a of the line, the count logged after the loop. `pso_manifest_read` keeps the string form for the other callers.
+- **Check:** the same rows taken and skipped (`DM_PSO_WARM_MAX=6000`: "capped at 6000 rows (14174 more skipped)" before and after), `t_shmap_warm` 63/63, charged malloc at 20 s 63-65 MB with the list (131 before), parse 0.65-0.8 s (0.9 s before). On the Apple TV the list is capped at 6,000 rows and the saving is within noise (boot malloc 391 against 394 MB).
+- **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#found-on-this-game) 4.0.1 on the Mac (M1 Pro).
